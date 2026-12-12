@@ -1,0 +1,39 @@
+# C compiler outputs
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.d
+*.exe
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+
+# Library archive
+/libRS30X.a
+
+# Project binaries
+/test_rs30x
+/sample/move
+/sample/change_servo_id
+/sample/step_response
+/sample/interpolate
+
+# Generated measurement logs
+*.csv
+
+# Crash dumps
+/core
+/core.*
+
+# Editor and OS metadata
+.DS_Store
+*~
+*.swp
+*.swo
+
+# Local agent instructions
+/AGENTS.md

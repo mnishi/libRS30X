@@ -44,7 +44,7 @@ The UART TXD line idles high. Since pin 13 (`/4OE`) is active-low, a high TXD di
 
 When TXD goes low, channel 4 is enabled. Pin 12 is tied to GND, so pin 11 drives the DATA bus low. When TXD returns high, channel 4 is disabled and the pull-up returns the bus high. This lets TXD send low bits while releasing the bus for high bits and for servo replies, without a separate direction GPIO.
 
-Channel 3 is always enabled, so Pi RXD reads the shared DATA bus during transmission and receives an echo of the outgoing request. `rs30x_get_status()` discards its matching 8-byte request echo before reading the 26-byte return packet.
+Channel 3 is always enabled, so Pi RXD reads the shared DATA bus during transmission and receives an echo of the outgoing request. `rs30x_get_position()` discards its matching 8-byte request echo before reading the 10-byte return packet containing the two present-position bytes. `rs30x_get_status()` requests the larger No.30–43 range.
 
 ## Servo power and signal
 

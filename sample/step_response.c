@@ -20,11 +20,11 @@
 
 typedef struct {
     uint32_t elapsed_us;
+    uint32_t command_elapsed_us;
     uint32_t step;
     uint32_t start_lateness_us;
     int16_t command_pos;
     int16_t current_pos;
-    int16_t target_pos;
     uint8_t status_ok;
 } log_entry_t;
 
@@ -94,9 +94,9 @@ static int sleep_seconds(long seconds) {
 }
 
 static void append_log_entry(uint32_t step, uint32_t elapsed_us,
+                             uint32_t command_elapsed_us,
                              uint32_t start_lateness_us, int16_t command_pos,
-                             int status_ok, int16_t current_pos,
-                             int16_t target_pos) {
+                             int status_ok, int16_t current_pos) {
     if (log_count >= MAX_LOG_ENTRIES) {
         dropped_log_entries++;
         return;
@@ -104,11 +104,11 @@ static void append_log_entry(uint32_t step, uint32_t elapsed_us,
 
     log_entry_t *entry = &log_buffer[log_count++];
     entry->elapsed_us = elapsed_us;
+    entry->command_elapsed_us = command_elapsed_us;
     entry->step = step;
     entry->start_lateness_us = start_lateness_us;
     entry->command_pos = command_pos;
     entry->current_pos = current_pos;
-    entry->target_pos = target_pos;
     entry->status_ok = (uint8_t)(status_ok != 0);
 }
 
@@ -149,6 +149,7 @@ static void *run_experiment(void *arg) {
 
     size_t phase_count = sizeof(command_targets) / sizeof(command_targets[0]);
     size_t periods_per_phase = STEP_HOLD_MS / CONTROL_PERIOD_MS;
+    uint32_t command_elapsed_us = 0;
     for (size_t phase = 0; phase < phase_count; phase++) {
         int16_t command_pos = command_targets[phase];
 
@@ -175,13 +176,20 @@ static void *run_experiment(void *arg) {
                 set_experiment_error(experiment, errno, step_number);
                 goto cleanup;
             }
+            if (period == 0) {
+                struct timespec command_sent_time;
+                if (clock_gettime(CLOCK_MONOTONIC, &command_sent_time) != 0) {
+                    set_experiment_error(experiment, errno, step_number);
+                    goto cleanup;
+                }
+                command_elapsed_us = nanoseconds_to_microseconds(
+                    diff_nanoseconds(&command_sent_time, &timeline_start));
+            }
 
             int status_ok = 0;
             int16_t current_pos = 0;
-            int16_t target_pos = 0;
-            if (rs30x_get_status(con, experiment->servo_id) == 0 &&
-                rs30x_get_position(con, experiment->servo_id,
-                                   &current_pos, &target_pos) == 0) {
+            if (rs30x_get_position(con, experiment->servo_id,
+                                   &current_pos) == 0) {
                 status_ok = 1;
             }
 
@@ -193,8 +201,9 @@ static void *run_experiment(void *arg) {
             uint32_t elapsed_us = nanoseconds_to_microseconds(
                 diff_nanoseconds(&sample_time, &timeline_start));
 
-            append_log_entry(step_number, elapsed_us, start_lateness_us,
-                             command_pos, status_ok, current_pos, target_pos);
+            append_log_entry(step_number, elapsed_us, command_elapsed_us,
+                             start_lateness_us, command_pos, status_ok,
+                             current_pos);
         }
     }
 
@@ -260,16 +269,16 @@ static int create_realtime_thread(pthread_t *thread, experiment_t *experiment) {
 }
 
 static void write_csv(uint8_t servo_id) {
-    printf("elapsed_ms,step,servo_id,command_tenth_deg,current_tenth_deg,"
-           "target_tenth_deg,status_ok,start_lateness_us\n");
+    printf("elapsed_ms,command_sent_elapsed_ms,step,servo_id,"
+           "command_tenth_deg,current_tenth_deg,status_ok,start_lateness_us\n");
     for (size_t i = 0; i < log_count; i++) {
         const log_entry_t *entry = &log_buffer[i];
-        printf("%.3f,%" PRIu32 ",%u,%d,",
+        printf("%.3f,%.3f,%" PRIu32 ",%u,%d,",
                (double)entry->elapsed_us / 1000.0,
+               (double)entry->command_elapsed_us / 1000.0,
                entry->step, (unsigned int)servo_id, entry->command_pos);
         if (entry->status_ok) {
-            printf("%d,%d,1,%" PRIu32 "\n",
-                   entry->current_pos, entry->target_pos,
+            printf("%d,1,%" PRIu32 "\n", entry->current_pos,
                    entry->start_lateness_us);
         } else {
             printf("nan,nan,0,%" PRIu32 "\n", entry->start_lateness_us);

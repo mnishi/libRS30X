@@ -26,7 +26,7 @@ typedef struct {
     int serial_fd;
     char device_path[256];
     size_t status_bytes_received;
-    uint8_t status[256][18]; // Status payload storage (IDs 0 to 255)
+    uint8_t status[256][14]; // Memory map bytes 30 through 43
     int has_status[256];
 } rs30x_controller_t;
 
@@ -95,9 +95,10 @@ int rs30x_move_multi(rs30x_controller_t *con, const rs30x_param_t *params, size_
 int rs30x_get_status(rs30x_controller_t *con, uint8_t id);
 
 /**
- * @brief Unpack current and target positions from cached status.
+ * @brief Request and return the servo's present position.
  */
-int rs30x_get_position(const rs30x_controller_t *con, uint8_t id, int16_t *pos_current, int16_t *pos_target);
+int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
+                       int16_t *pos_current);
 
 #ifdef __cplusplus
 }

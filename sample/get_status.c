@@ -10,7 +10,6 @@ int main(int argc, char *argv[]) {
     long parsed_id = 1;
     uint8_t id;
     int16_t current_position;
-    int16_t target_position;
     rs30x_controller_t con;
 
     if (argc > 2) {
@@ -33,9 +32,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (rs30x_get_status(&con, id) < 0) {
+    if (rs30x_get_position(&con, id, &current_position) < 0) {
         int saved_errno = errno;
-        fprintf(stderr, "Failed to read servo status: received %zu/26 reply bytes",
+        fprintf(stderr, "Failed to read servo position: received %zu/10 reply bytes",
                 con.status_bytes_received);
         if (saved_errno != 0) {
             fprintf(stderr, " (%s)", strerror(saved_errno));
@@ -45,14 +44,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (rs30x_get_position(&con, id, &current_position, &target_position) < 0) {
-        fprintf(stderr, "Status was received, but position data is unavailable\n");
-        rs30x_close(&con);
-        return 1;
-    }
-
-    printf("servo_id,current_tenth_deg,target_tenth_deg\n");
-    printf("%u,%d,%d\n", id, current_position, target_position);
+    printf("servo_id,current_tenth_deg\n");
+    printf("%u,%d\n", id, current_position);
     rs30x_close(&con);
     return 0;
 }

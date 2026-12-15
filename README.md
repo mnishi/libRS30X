@@ -34,7 +34,7 @@ The library configures the port for 115200 baud, 8 data bits, no parity, and one
 
 The library does not control GPIO pins or switch the half-duplex bus direction. The interface circuit must handle transmit/receive direction automatically. A manually controlled SN74HC125N direction pin, such as `/1OE` wired to GPIO18, is not supported by the library.
 
-For status requests, the library discards the matching 8-byte request echo before reading the 26-byte servo return packet.
+`rs30x_get_position()` requests only the two present-position bytes at memory-map addresses No.42/43. It discards the matching 8-byte request echo, then reads and validates the 10-byte return packet. `rs30x_get_status()` remains available for the No.30–43 range, including the servo's goal position.
 
 ## Examples
 
@@ -53,7 +53,7 @@ The step-response sample runs a sequence (`0°`, `+30°`, `-30°`, `0°`), holdi
 ./sample/step_response 3 > step_response.csv
 ```
 
-The CSV contains monotonic elapsed time, step number, servo ID, commanded position, measured current and target positions from `rs30x_get_status`, status success, and scheduler start lateness. Timed-out status reads are marked with `nan` and `status_ok=0`.
+The CSV records monotonic sample time, the time the movement command finished transmitting, step number, servo ID, commanded position, measured current position, status success, and scheduler start lateness. The commanded position is the experiment setpoint; communication and status-read delay are reflected by the difference between command-send and sample timestamps. Timed-out status reads are marked with `nan` and `status_ok=0`.
 
 ## Use the library
 

@@ -19,8 +19,14 @@
 #endif
 #endif
 
-#define RS30X_STATUS_REQUEST_SIZE 8
-#define RS30X_STATUS_REPLY_SIZE 26
+#define RS30X_REQUEST_SIZE 8
+#define RS30X_STATUS_DATA_ADDRESS 0x1E
+#define RS30X_STATUS_DATA_SIZE 14
+#define RS30X_STATUS_REPLY_SIZE (7 + RS30X_STATUS_DATA_SIZE + 1)
+#define RS30X_POSITION_DATA_ADDRESS 0x2A
+#define RS30X_POSITION_DATA_SIZE 2
+#define RS30X_POSITION_REPLY_SIZE (7 + RS30X_POSITION_DATA_SIZE + 1)
+#define RS30X_REPLY_TIMEOUT_NS 8000000LL
 
 /* Internal function: Calculate checksum */
 static uint8_t rs30x_calc_checksum(const uint8_t *data, size_t len) {
@@ -275,102 +281,153 @@ int rs30x_move_multi(rs30x_controller_t *con, const rs30x_param_t *params, size_
     return rs30x_send(con, packet, idx);
 }
 
-int rs30x_get_status(rs30x_controller_t *con, uint8_t id) {
+static int rs30x_receive_reply(rs30x_controller_t *con, uint8_t id,
+                               const uint8_t *request, size_t request_size,
+                               uint8_t *reply, size_t reply_size,
+                               size_t reply_data_size) {
     con->status_bytes_received = 0;
-    uint8_t packet[8];
-    packet[0] = 0xFA;
-    packet[1] = 0xAF;
-    packet[2] = id;
-    packet[3] = 0x09;
-    packet[4] = 0x00;
-    packet[5] = 0x00;
-    packet[6] = 0x01;
-    packet[7] = rs30x_calc_checksum(packet, 7);
+    if (con->serial_fd < 0) {
+        memset(reply, 0, reply_size);
+        reply[0] = 0xFD;
+        reply[1] = 0xDF;
+        reply[2] = id;
+        reply[4] = request[4];
+        reply[5] = (uint8_t)reply_data_size;
+        reply[6] = 0x01;
+        reply[reply_size - 1] = rs30x_calc_checksum(reply, reply_size - 1);
+        con->status_bytes_received = reply_size;
+        return 0;
+    }
 
-    if (rs30x_send(con, packet, 8) < 0) {
+    size_t expected_size = request_size + reply_size;
+    uint8_t rx_buf[expected_size];
+    ssize_t total_read = 0;
+    struct timespec read_start;
+    if (clock_gettime(CLOCK_MONOTONIC, &read_start) != 0) {
         return -1;
     }
 
-    uint8_t buf[RS30X_STATUS_REPLY_SIZE];
-    if (con->serial_fd >= 0) {
-        uint8_t rx_buf[RS30X_STATUS_REQUEST_SIZE + RS30X_STATUS_REPLY_SIZE];
-        ssize_t total_read = 0;
-        struct timespec read_start;
-        if (clock_gettime(CLOCK_MONOTONIC, &read_start) != 0) {
+    while (total_read < (ssize_t)expected_size) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
             return -1;
         }
+        long long elapsed_ns =
+            ((long long)now.tv_sec - (long long)read_start.tv_sec) * 1000000000LL +
+            ((long long)now.tv_nsec - (long long)read_start.tv_nsec);
+        long long remaining_ns = RS30X_REPLY_TIMEOUT_NS - elapsed_ns;
+        if (remaining_ns <= 0) {
+            break;
+        }
 
-        while (total_read < (ssize_t)sizeof(rx_buf)) {
-            struct timespec now;
-            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-                return -1;
-            }
-            long long elapsed_ns =
-                ((long long)now.tv_sec - (long long)read_start.tv_sec) * 1000000000LL +
-                ((long long)now.tv_nsec - (long long)read_start.tv_nsec);
-            long long remaining_ns = 8000000LL - elapsed_ns;
-            if (remaining_ns <= 0) {
-                break;
-            }
+        int timeout_ms = (int)((remaining_ns + 999999LL) / 1000000LL);
+        struct pollfd pfd;
+        pfd.fd = con->serial_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, timeout_ms);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            break;
+        }
 
-            int timeout_ms = (int)((remaining_ns + 999999LL) / 1000000LL);
-            struct pollfd pfd;
-            pfd.fd = con->serial_fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            int ready = poll(&pfd, 1, timeout_ms);
-            if (ready < 0 && errno == EINTR) {
-                continue;
-            }
-            if (ready <= 0) {
-                break;
-            }
-
-            ssize_t r = read(con->serial_fd, rx_buf + total_read,
-                             sizeof(rx_buf) - (size_t)total_read);
-            if (r < 0 && errno == EINTR) {
-                continue;
-            }
-            if (r <= 0) break;
-            total_read += r;
-            if (total_read > RS30X_STATUS_REQUEST_SIZE) {
-                size_t reply_bytes = (size_t)total_read - RS30X_STATUS_REQUEST_SIZE;
-                con->status_bytes_received = reply_bytes > RS30X_STATUS_REPLY_SIZE
-                    ? RS30X_STATUS_REPLY_SIZE : reply_bytes;
-            }
+        ssize_t received = read(con->serial_fd, rx_buf + total_read,
+                                expected_size - (size_t)total_read);
+        if (received < 0 && errno == EINTR) {
+            continue;
         }
-        if (total_read < (ssize_t)sizeof(rx_buf)) {
-            errno = ETIMEDOUT;
-            return -1;
+        if (received <= 0) {
+            break;
         }
-        if (memcmp(rx_buf, packet, RS30X_STATUS_REQUEST_SIZE) != 0) {
-            errno = EPROTO;
-            return -1;
+        total_read += received;
+        if (total_read > (ssize_t)request_size) {
+            size_t reply_bytes = (size_t)total_read - request_size;
+            con->status_bytes_received = reply_bytes > reply_size
+                ? reply_size : reply_bytes;
         }
-        memcpy(buf, rx_buf + RS30X_STATUS_REQUEST_SIZE, sizeof(buf));
-    } else {
-        for (int i = 0; i < RS30X_STATUS_REPLY_SIZE; i++) {
-            buf[i] = (uint8_t)i;
-        }
-        con->status_bytes_received = RS30X_STATUS_REPLY_SIZE;
     }
 
-    memcpy(con->status[id], &buf[7], 18);
-    con->has_status[id] = 1;
+    if (total_read < (ssize_t)expected_size) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    if (memcmp(rx_buf, request, request_size) != 0) {
+        errno = EPROTO;
+        return -1;
+    }
 
+    memcpy(reply, rx_buf + request_size, reply_size);
+    if (reply[0] != 0xFD || reply[1] != 0xDF || reply[2] != id ||
+        reply[5] != reply_data_size || reply[6] != 0x01 ||
+        rs30x_calc_checksum(reply, reply_size - 1) != reply[reply_size - 1]) {
+        errno = EPROTO;
+        return -1;
+    }
     return 0;
 }
 
-int rs30x_get_position(const rs30x_controller_t *con, uint8_t id, int16_t *pos_current, int16_t *pos_target) {
-    if (!con->has_status[id]) {
+int rs30x_get_status(rs30x_controller_t *con, uint8_t id) {
+    uint8_t packet[RS30X_REQUEST_SIZE];
+    packet[0] = 0xFA;
+    packet[1] = 0xAF;
+    packet[2] = id;
+    packet[3] = 0x0F;
+    packet[4] = RS30X_STATUS_DATA_ADDRESS;
+    packet[5] = RS30X_STATUS_DATA_SIZE;
+    packet[6] = 0x00;
+    packet[7] = rs30x_calc_checksum(packet, 7);
+
+    if (rs30x_send(con, packet, sizeof(packet)) < 0) {
         return -1;
     }
-    const uint8_t *p = con->status[id];
-    if (pos_current) {
-        *pos_current = (int16_t)(p[0] | (p[1] << 8));
+
+    uint8_t reply[RS30X_STATUS_REPLY_SIZE];
+    if (rs30x_receive_reply(con, id, packet, sizeof(packet), reply,
+                            sizeof(reply), RS30X_STATUS_DATA_SIZE) < 0) {
+        return -1;
     }
-    if (pos_target) {
-        *pos_target = (int16_t)(p[2] | (p[3] << 8));
+    if (reply[4] != RS30X_STATUS_DATA_ADDRESS) {
+        errno = EPROTO;
+        return -1;
+    }
+
+    memcpy(con->status[id], reply + 7, RS30X_STATUS_DATA_SIZE);
+    con->has_status[id] = 1;
+    return 0;
+}
+
+int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
+                       int16_t *pos_current) {
+    uint8_t packet[RS30X_REQUEST_SIZE];
+    packet[0] = 0xFA;
+    packet[1] = 0xAF;
+    packet[2] = id;
+    packet[3] = 0x0F;
+    packet[4] = RS30X_POSITION_DATA_ADDRESS;
+    packet[5] = RS30X_POSITION_DATA_SIZE;
+    packet[6] = 0x00;
+    packet[7] = rs30x_calc_checksum(packet, 7);
+
+    if (rs30x_send(con, packet, sizeof(packet)) < 0) {
+        return -1;
+    }
+
+    uint8_t reply[RS30X_POSITION_REPLY_SIZE];
+    if (rs30x_receive_reply(con, id, packet, sizeof(packet), reply,
+                            sizeof(reply), RS30X_POSITION_DATA_SIZE) < 0) {
+        return -1;
+    }
+    if (reply[4] != RS30X_POSITION_DATA_ADDRESS) {
+        errno = EPROTO;
+        return -1;
+    }
+
+    uint16_t raw_position = (uint16_t)reply[7] |
+                            ((uint16_t)reply[8] << 8);
+    if (pos_current != NULL) {
+        *pos_current = (int16_t)raw_position;
     }
     return 0;
 }

@@ -21,6 +21,7 @@
 /sample/change_servo_id
 /sample/step_response
 /sample/interpolate
+/sample/get_status
 
 # Generated measurement logs
 *.csv

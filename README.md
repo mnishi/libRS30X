@@ -16,7 +16,7 @@ There are no Python runtime or package dependencies.
 make
 ```
 
-This builds `libRS30X.a` and three sample programs. To remove generated binaries and object files:
+This builds `libRS30X.a` and four sample programs. To remove generated binaries and object files:
 
 ```sh
 make clean
@@ -32,7 +32,9 @@ export RS30X_SERIAL_DEVICE=/dev/ttyUSB0
 
 The library configures the port for 115200 baud, 8 data bits, no parity, and one stop bit. If the environment variable is unset, the library runs in mock mode: commands are accepted without transmission and status reads return sample data.
 
-When `RS30X_SERIAL_DEVICE` resolves to `/dev/ttyAMA0`, the library automatically uses BCM GPIO18 to control the SN74HC125N transmit buffer. GPIO18 is driven low while sending and high after transmission completes so the servo can reply. This requires `/dev/gpiomem` access; add the user to the `gpio` group if needed. Set `RS30X_DIRECTION_GPIO` to another BCM GPIO number to select a different pin, or set it to `off` to disable direction control. Disabling it is only appropriate when another circuit handles bus direction.
+The library does not control GPIO pins or switch the half-duplex bus direction. The interface circuit must handle transmit/receive direction automatically. A manually controlled SN74HC125N direction pin, such as `/1OE` wired to GPIO18, is not supported by the library.
+
+For status requests, the library discards the matching 8-byte request echo before reading the 26-byte servo return packet.
 
 ## Examples
 
@@ -40,9 +42,10 @@ When `RS30X_SERIAL_DEVICE` resolves to `/dev/ttyAMA0`, the library automatically
 ./sample/move
 ./sample/change_servo_id 2 [src_id]
 ./sample/step_response [servo_id]
+./sample/get_status [servo_id]
 ```
 
-The samples operate servos and can move hardware. Connect the intended device and verify the servo IDs and movement ranges before running them.
+The movement samples can move hardware. Connect the intended device and verify the servo IDs and movement ranges before running them. `get_status` only requests and prints the selected servo's current and target positions; it does not send a movement command. The default servo ID is 1.
 
 The step-response sample runs a sequence (`0°`, `+30°`, `-30°`, `0°`), holding each setpoint for 500 ms. It samples one servo every 10 ms on an absolute `CLOCK_MONOTONIC` schedule in a pthread, producing 200 log records. A movement command is sent at each phase transition; the held setpoint is recorded on every sample row. The thread requests `SCHED_RR` priority 40; if the system does not allow that priority, it prints a warning and continues with the default scheduler. It stores up to 10,000 log records in a static buffer and performs no log-file output. CSV is written by the main thread after the periodic thread exits. The default servo ID is 1. For example, select servo 3 and save its log with:
 

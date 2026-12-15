@@ -25,11 +25,7 @@ typedef struct {
 typedef struct {
     int serial_fd;
     char device_path[256];
-    int gpio_mem_fd;
-    volatile uint32_t *gpio_regs;
-    int direction_gpio;
-    uint32_t direction_original_function;
-    int direction_gpio_enabled;
+    size_t status_bytes_received;
     uint8_t status[256][18]; // Status payload storage (IDs 0 to 255)
     int has_status[256];
 } rs30x_controller_t;

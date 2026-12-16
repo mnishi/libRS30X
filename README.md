@@ -53,7 +53,7 @@ The step-response sample runs a sequence (`0°`, `+30°`, `-30°`, `0°`), holdi
 ./sample/step_response 3 > step_response.csv
 ```
 
-The CSV records monotonic sample time, the time the movement command finished transmitting, step number, servo ID, commanded position, measured current position, status success, and scheduler start lateness. The commanded position is the experiment setpoint; communication and status-read delay are reflected by the difference between command-send and sample timestamps. Timed-out status reads are marked with `nan` and `status_ok=0`.
+The CSV records monotonic sample time, the time the movement command finished transmitting, step number, servo ID, commanded position, measured current position, status success, scheduler start lateness, and separate position-request send and reply-read durations. The commanded position is the experiment setpoint; communication and status-read delay are reflected by the difference between command-send and sample timestamps. Timed-out position reads are marked with `nan` and `status_ok=0`.
 
 ## Use the library
 

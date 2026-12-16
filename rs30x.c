@@ -38,6 +38,18 @@ static uint8_t rs30x_calc_checksum(const uint8_t *data, size_t len) {
     return sum;
 }
 
+static uint32_t rs30x_elapsed_us(const struct timespec *start,
+                                 const struct timespec *end) {
+    long long elapsed_ns =
+        ((long long)end->tv_sec - (long long)start->tv_sec) * 1000000000LL +
+        ((long long)end->tv_nsec - (long long)start->tv_nsec);
+    if (elapsed_ns <= 0) {
+        return 0;
+    }
+    unsigned long long elapsed_us = (unsigned long long)elapsed_ns / 1000ULL;
+    return elapsed_us > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed_us;
+}
+
 /* Internal function: Send packet */
 static int rs30x_send(rs30x_controller_t *con, const uint8_t *data, size_t len) {
     if (con->serial_fd < 0) {
@@ -400,6 +412,8 @@ int rs30x_get_status(rs30x_controller_t *con, uint8_t id) {
 
 int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
                        int16_t *pos_current) {
+    con->last_position_send_us = 0;
+    con->last_position_reply_us = 0;
     uint8_t packet[RS30X_REQUEST_SIZE];
     packet[0] = 0xFA;
     packet[1] = 0xAF;
@@ -410,13 +424,32 @@ int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
     packet[6] = 0x00;
     packet[7] = rs30x_calc_checksum(packet, 7);
 
-    if (rs30x_send(con, packet, sizeof(packet)) < 0) {
+    struct timespec stage_start;
+    struct timespec stage_end;
+    if (clock_gettime(CLOCK_MONOTONIC, &stage_start) != 0) {
+        return -1;
+    }
+    int send_result = rs30x_send(con, packet, sizeof(packet));
+    if (clock_gettime(CLOCK_MONOTONIC, &stage_end) != 0) {
+        return -1;
+    }
+    con->last_position_send_us = rs30x_elapsed_us(&stage_start, &stage_end);
+    if (send_result < 0) {
         return -1;
     }
 
     uint8_t reply[RS30X_POSITION_REPLY_SIZE];
-    if (rs30x_receive_reply(con, id, packet, sizeof(packet), reply,
-                            sizeof(reply), RS30X_POSITION_DATA_SIZE) < 0) {
+    if (clock_gettime(CLOCK_MONOTONIC, &stage_start) != 0) {
+        return -1;
+    }
+    int receive_result = rs30x_receive_reply(
+        con, id, packet, sizeof(packet), reply, sizeof(reply),
+        RS30X_POSITION_DATA_SIZE);
+    if (clock_gettime(CLOCK_MONOTONIC, &stage_end) != 0) {
+        return -1;
+    }
+    con->last_position_reply_us = rs30x_elapsed_us(&stage_start, &stage_end);
+    if (receive_result < 0) {
         return -1;
     }
     if (reply[4] != RS30X_POSITION_DATA_ADDRESS) {

@@ -1,0 +1,3 @@
+[submodule "sample/ext/evdsptc"]
+	path = sample/ext/evdsptc
+	url = https://github.com/evdrvn/evdsptc.git

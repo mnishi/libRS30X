@@ -26,6 +26,8 @@ typedef struct {
     int serial_fd;
     char device_path[256];
     size_t status_bytes_received;
+    uint32_t last_position_send_us;
+    uint32_t last_position_reply_us;
     uint8_t status[256][14]; // Memory map bytes 30 through 43
     int has_status[256];
 } rs30x_controller_t;

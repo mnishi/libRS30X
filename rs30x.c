@@ -56,7 +56,9 @@ static int rs30x_send(rs30x_controller_t *con, const uint8_t *data, size_t len) 
         // If the serial port is not open, return success as a mock
         return 0;
     }
-    tcflush(con->serial_fd, TCIOFLUSH);
+    if (tcflush(con->serial_fd, TCIFLUSH) != 0) {
+        return -1;
+    }
 
     size_t total_written = 0;
     while (total_written < len) {
@@ -74,9 +76,6 @@ static int rs30x_send(rs30x_controller_t *con, const uint8_t *data, size_t len) 
         total_written += (size_t)written;
     }
 
-    if (tcdrain(con->serial_fd) != 0) {
-        return -1;
-    }
     return 0;
 }
 
@@ -298,6 +297,7 @@ static int rs30x_receive_reply(rs30x_controller_t *con, uint8_t id,
                                uint8_t *reply, size_t reply_size,
                                size_t reply_data_size) {
     con->status_bytes_received = 0;
+    con->last_transaction_bytes_received = 0;
     if (con->serial_fd < 0) {
         memset(reply, 0, reply_size);
         reply[0] = 0xFD;
@@ -354,6 +354,7 @@ static int rs30x_receive_reply(rs30x_controller_t *con, uint8_t id,
             break;
         }
         total_read += received;
+        con->last_transaction_bytes_received = (size_t)total_read;
         if (total_read > (ssize_t)request_size) {
             size_t reply_bytes = (size_t)total_read - request_size;
             con->status_bytes_received = reply_bytes > reply_size
@@ -412,6 +413,7 @@ int rs30x_get_status(rs30x_controller_t *con, uint8_t id) {
 
 int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
                        int16_t *pos_current) {
+    con->last_transaction_bytes_received = 0;
     con->last_position_send_us = 0;
     con->last_position_reply_us = 0;
     uint8_t packet[RS30X_REQUEST_SIZE];

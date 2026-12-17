@@ -247,6 +247,12 @@ int main(int argc, char *argv[]) {
     param.sched_priority = RT_SCHED_PRIORITY;
     pthread_setschedparam(th, SCHED_RR, &param);
 
+    if (rs30x_set_reply_delay(&con, experiment.servo_id, 0) < 0)
+    {
+        set_experiment_error(&experiment, errno, 0);
+        goto cleanup;
+    }
+
     if (rs30x_torque_on(&con, experiment.servo_id) < 0) {
         set_experiment_error(&experiment, errno, 0);
         goto cleanup;

@@ -385,6 +385,21 @@ static int rs30x_receive_pending(rs30x_controller_t *con, int expected_type) {
                         con->pending_echo_found = 1;
                         con->pending_echo_window_size = 0;
                     }
+                } else if (con->pending_reply_bytes == 0) {
+                    if (incoming[i] == 0xFD) {
+                        con->pending_reply[0] = incoming[i];
+                        con->pending_reply_bytes = 1;
+                    }
+                } else if (con->pending_reply_bytes == 1) {
+                    if (incoming[i] == 0xDF) {
+                        con->pending_reply[1] = incoming[i];
+                        con->pending_reply_bytes = 2;
+                    } else if (incoming[i] == 0xFD) {
+                        con->pending_reply[0] = incoming[i];
+                    } else {
+                        con->pending_reply_bytes = 0;
+                    }
+                    con->status_bytes_received = con->pending_reply_bytes;
                 } else if (con->pending_reply_bytes <
                            con->pending_reply_size) {
                     con->pending_reply[con->pending_reply_bytes++] =

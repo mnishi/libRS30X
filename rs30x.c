@@ -298,6 +298,8 @@ static int rs30x_receive_reply(rs30x_controller_t *con, uint8_t id,
                                size_t reply_data_size) {
     con->status_bytes_received = 0;
     con->last_transaction_bytes_received = 0;
+    con->last_transaction_rx_data_size = 0;
+    con->last_transaction_rx_data_truncated = 0;
     if (con->serial_fd < 0) {
         memset(reply, 0, reply_size);
         reply[0] = 0xFD;
@@ -363,6 +365,17 @@ static int rs30x_receive_reply(rs30x_controller_t *con, uint8_t id,
         }
 
         con->last_transaction_bytes_received += (size_t)received;
+        size_t rx_available = RS30X_DIAGNOSTIC_RX_CAPACITY -
+                              con->last_transaction_rx_data_size;
+        size_t rx_to_copy = (size_t)received < rx_available
+            ? (size_t)received : rx_available;
+        memcpy(con->last_transaction_rx_data +
+                   con->last_transaction_rx_data_size,
+               incoming, rx_to_copy);
+        con->last_transaction_rx_data_size += rx_to_copy;
+        if (rx_to_copy < (size_t)received) {
+            con->last_transaction_rx_data_truncated = 1;
+        }
         for (ssize_t i = 0; i < received; i++) {
             if (!request_echo_found) {
                 if (echo_window_size == request_size) {
@@ -428,6 +441,8 @@ int rs30x_get_status(rs30x_controller_t *con, uint8_t id) {
 int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
                        int16_t *pos_current) {
     con->last_transaction_bytes_received = 0;
+    con->last_transaction_rx_data_size = 0;
+    con->last_transaction_rx_data_truncated = 0;
     con->last_position_send_us = 0;
     con->last_position_reply_us = 0;
     uint8_t packet[RS30X_REQUEST_SIZE];

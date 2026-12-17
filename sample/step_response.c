@@ -26,6 +26,9 @@ typedef struct {
     uint64_t command_elapsed_us;
     uint64_t get_position_duration_us;
     size_t received_bytes;
+    size_t received_data_size;
+    uint8_t received_data[RS30X_DIAGNOSTIC_RX_CAPACITY];
+    uint8_t received_data_truncated;
     uint32_t step;
     int16_t command_pos;
     int16_t current_pos;
@@ -84,9 +87,9 @@ static uint64_t elapsed_microseconds(const struct timespec *start,
 
 static void append_log_entry(uint32_t step, uint64_t elapsed_us,
                              uint64_t sent_us, uint64_t get_position_us,
-                             size_t received_bytes, int16_t command_pos,
-                             int status_ok, int16_t current_pos,
-                             int error_number) {
+                             const rs30x_controller_t *controller,
+                             int16_t command_pos, int status_ok,
+                             int16_t current_pos, int error_number) {
     if (log_count >= MAX_LOG_ENTRIES) {
         dropped_log_entries++;
         return;
@@ -96,7 +99,15 @@ static void append_log_entry(uint32_t step, uint64_t elapsed_us,
     entry->elapsed_us = elapsed_us;
     entry->command_elapsed_us = sent_us;
     entry->get_position_duration_us = get_position_us;
-    entry->received_bytes = received_bytes;
+    entry->received_bytes = controller->last_transaction_bytes_received;
+    entry->received_data_size = status_ok
+        ? 0 : controller->last_transaction_rx_data_size;
+    if (entry->received_data_size > 0) {
+        memcpy(entry->received_data, controller->last_transaction_rx_data,
+               entry->received_data_size);
+    }
+    entry->received_data_truncated = status_ok
+        ? 0 : (uint8_t)controller->last_transaction_rx_data_truncated;
     entry->step = step;
     entry->command_pos = command_pos;
     entry->current_pos = current_pos;
@@ -170,8 +181,7 @@ static bool run_experiment(evdsptc_event_t *arg) {
                      command_elapsed_us,
                      elapsed_microseconds(&get_position_start,
                                           &get_position_end),
-                     con->last_transaction_bytes_received, command_pos,
-                     status_ok, current_pos, error_number);
+                     con, command_pos, status_ok, current_pos, error_number);
 
     period++;
     if (period >= periods_per_phase) {
@@ -185,15 +195,23 @@ static bool run_experiment(evdsptc_event_t *arg) {
 static void write_csv(uint8_t servo_id) {
     printf("elapsed_ms,command_sent_elapsed_ms,step,servo_id,"
            "get_position_duration_ms,received_bytes,errno,"
+           "received_data_hex,received_data_truncated,"
            "command_tenth_deg,current_tenth_deg,status_ok\n");
     for (size_t i = 0; i < log_count; i++) {
         const log_entry_t *entry = &log_buffer[i];
-        printf("%.3f,%.3f,%" PRIu32 ",%u,%.3f,%zu,%d,%d,",
+        printf("%.3f,%.3f,%" PRIu32 ",%u,%.3f,%zu,%d,",
                (double)entry->elapsed_us / 1000.0,
                (double)entry->command_elapsed_us / 1000.0,
                entry->step, (unsigned int)servo_id,
                (double)entry->get_position_duration_us / 1000.0,
-               entry->received_bytes, entry->error_number,
+               entry->received_bytes, entry->error_number);
+        for (size_t byte = 0; byte < entry->received_data_size; byte++) {
+            printf("%02x", entry->received_data[byte]);
+        }
+        if (entry->received_data_truncated) {
+            printf("...");
+        }
+        printf(",%u,%d,", (unsigned int)entry->received_data_truncated,
                entry->command_pos);
         if (entry->status_ok) {
             printf("%d,1\n", entry->current_pos);

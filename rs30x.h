@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 #define RS30X_BAUDRATE 115200
+#define RS30X_DIAGNOSTIC_RX_CAPACITY 128
 
 /**
  * @brief Servo parameter structure for simultaneous multi-servo movement.
@@ -27,6 +28,9 @@ typedef struct {
     char device_path[256];
     size_t status_bytes_received;
     size_t last_transaction_bytes_received;
+    uint8_t last_transaction_rx_data[RS30X_DIAGNOSTIC_RX_CAPACITY];
+    size_t last_transaction_rx_data_size;
+    int last_transaction_rx_data_truncated;
     uint32_t last_position_send_us;
     uint32_t last_position_reply_us;
     uint8_t status[256][14]; // Memory map bytes 30 through 43

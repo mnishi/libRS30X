@@ -19,7 +19,7 @@
 #define MAX_LOG_ENTRIES 10000
 #define RT_SCHED_POLICY SCHED_RR
 #define RT_SCHED_PRIORITY 40
-#define SERVO_REPLY_DELAY_500US_VALUE 8
+#define SERVO_REPLY_DELAY_1MS_VALUE 18
 
 typedef struct {
     uint64_t elapsed_us;
@@ -259,7 +259,7 @@ int main(int argc, char *argv[]) {
     pthread_setschedparam(th, SCHED_RR, &param);
 
     if (rs30x_set_reply_delay(&con, experiment.servo_id,
-                              SERVO_REPLY_DELAY_500US_VALUE) < 0)
+                              SERVO_REPLY_DELAY_1MS_VALUE) < 0)
     {
         set_experiment_error(&experiment, errno, 0);
         goto cleanup;

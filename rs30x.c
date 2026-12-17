@@ -26,7 +26,7 @@
 #define RS30X_POSITION_DATA_ADDRESS 0x2A
 #define RS30X_POSITION_DATA_SIZE 2
 #define RS30X_POSITION_REPLY_SIZE (7 + RS30X_POSITION_DATA_SIZE + 1)
-#define RS30X_REPLY_TIMEOUT_NS 8000000LL
+#define RS30X_REPLY_TIMEOUT_NS 6000000LL
 
 /* Internal function: Calculate checksum */
 static uint8_t rs30x_calc_checksum(const uint8_t *data, size_t len) {
@@ -308,18 +308,20 @@ static int rs30x_receive_reply(rs30x_controller_t *con, uint8_t id,
         reply[6] = 0x01;
         reply[reply_size - 1] = rs30x_calc_checksum(reply, reply_size - 1);
         con->status_bytes_received = reply_size;
+        con->last_transaction_bytes_received = request_size + reply_size;
         return 0;
     }
 
-    size_t expected_size = request_size + reply_size;
-    uint8_t rx_buf[expected_size];
-    ssize_t total_read = 0;
+    uint8_t echo_window[request_size];
+    size_t echo_window_size = 0;
+    size_t reply_bytes_received = 0;
+    int request_echo_found = 0;
     struct timespec read_start;
     if (clock_gettime(CLOCK_MONOTONIC, &read_start) != 0) {
         return -1;
     }
 
-    while (total_read < (ssize_t)expected_size) {
+    while (!request_echo_found || reply_bytes_received < reply_size) {
         struct timespec now;
         if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
             return -1;
@@ -341,37 +343,49 @@ static int rs30x_receive_reply(rs30x_controller_t *con, uint8_t id,
         if (ready < 0 && errno == EINTR) {
             continue;
         }
-        if (ready <= 0) {
+        if (ready < 0) {
+            return -1;
+        }
+        if (ready == 0) {
             break;
         }
 
-        ssize_t received = read(con->serial_fd, rx_buf + total_read,
-                                expected_size - (size_t)total_read);
+        uint8_t incoming[64];
+        ssize_t received = read(con->serial_fd, incoming, sizeof(incoming));
         if (received < 0 && errno == EINTR) {
             continue;
         }
-        if (received <= 0) {
+        if (received < 0) {
+            return -1;
+        }
+        if (received == 0) {
             break;
         }
-        total_read += received;
-        con->last_transaction_bytes_received = (size_t)total_read;
-        if (total_read > (ssize_t)request_size) {
-            size_t reply_bytes = (size_t)total_read - request_size;
-            con->status_bytes_received = reply_bytes > reply_size
-                ? reply_size : reply_bytes;
+
+        con->last_transaction_bytes_received += (size_t)received;
+        for (ssize_t i = 0; i < received; i++) {
+            if (!request_echo_found) {
+                if (echo_window_size == request_size) {
+                    memmove(echo_window, echo_window + 1, request_size - 1);
+                    echo_window_size--;
+                }
+                echo_window[echo_window_size++] = incoming[i];
+                if (echo_window_size == request_size &&
+                    memcmp(echo_window, request, request_size) == 0) {
+                    request_echo_found = 1;
+                    echo_window_size = 0;
+                }
+            } else if (reply_bytes_received < reply_size) {
+                reply[reply_bytes_received++] = incoming[i];
+                con->status_bytes_received = reply_bytes_received;
+            }
         }
     }
 
-    if (total_read < (ssize_t)expected_size) {
+    if (!request_echo_found || reply_bytes_received < reply_size) {
         errno = ETIMEDOUT;
         return -1;
     }
-    if (memcmp(rx_buf, request, request_size) != 0) {
-        errno = EPROTO;
-        return -1;
-    }
-
-    memcpy(reply, rx_buf + request_size, reply_size);
     if (reply[0] != 0xFD || reply[1] != 0xDF || reply[2] != id ||
         reply[5] != reply_data_size || reply[6] != 0x01 ||
         rs30x_calc_checksum(reply, reply_size - 1) != reply[reply_size - 1]) {

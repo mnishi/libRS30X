@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -303,7 +304,9 @@ int main(int argc, char *argv[]) {
 
 cleanup:
     if (experiment.result == 0) {
-        if (clock_gettime(CLOCK_MONOTONIC, &timeline_start) != 0) {
+        if (con.serial_fd >= 0 && tcflush(con.serial_fd, TCIFLUSH) != 0) {
+            set_experiment_error(&experiment, errno, 0);
+        } else if (clock_gettime(CLOCK_MONOTONIC, &timeline_start) != 0) {
             set_experiment_error(&experiment, errno, 0);
         } else if (rs30x_get_position(&con, experiment.servo_id) < 0) {
             set_experiment_error(&experiment, errno, 1);

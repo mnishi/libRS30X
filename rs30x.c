@@ -320,8 +320,7 @@ static int rs30x_receive_pending(rs30x_controller_t *con, int expected_type) {
     }
 
     if (con->serial_fd >= 0) {
-        size_t bytes_this_call = 0;
-        while (bytes_this_call < 256) {
+        for (;;) {
             struct pollfd pfd = {
                 .fd = con->serial_fd,
                 .events = POLLIN,
@@ -351,8 +350,6 @@ static int rs30x_receive_pending(rs30x_controller_t *con, int expected_type) {
             if (received == 0) {
                 break;
             }
-            bytes_this_call += (size_t)received;
-
             con->last_transaction_bytes_received += (size_t)received;
             size_t rx_available = RS30X_DIAGNOSTIC_RX_CAPACITY -
                                   con->last_transaction_rx_data_size;

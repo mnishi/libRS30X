@@ -10,6 +10,12 @@ extern "C" {
 
 #define RS30X_BAUDRATE 115200
 #define RS30X_DIAGNOSTIC_RX_CAPACITY 128
+#define RS30X_REQUEST_PACKET_CAPACITY 8
+#define RS30X_REPLY_PACKET_CAPACITY 22
+
+#define RS30X_RECEIVE_ERROR (-1)
+#define RS30X_RECEIVE_PENDING 0
+#define RS30X_RECEIVE_COMPLETE 1
 
 /**
  * @brief Servo parameter structure for simultaneous multi-servo movement.
@@ -33,6 +39,19 @@ typedef struct {
     int last_transaction_rx_data_truncated;
     uint32_t last_position_send_us;
     uint32_t last_position_reply_us;
+    uint8_t pending_request[RS30X_REQUEST_PACKET_CAPACITY];
+    uint8_t pending_echo_window[RS30X_REQUEST_PACKET_CAPACITY];
+    uint8_t pending_reply[RS30X_REPLY_PACKET_CAPACITY];
+    size_t pending_request_size;
+    size_t pending_reply_size;
+    size_t pending_reply_data_size;
+    size_t pending_reply_bytes;
+    size_t pending_echo_window_size;
+    uint8_t pending_id;
+    uint8_t pending_address;
+    int pending_echo_found;
+    int pending_reply_active;
+    int pending_reply_type;
     uint8_t status[256][14]; // Memory map bytes 30 through 43
     int has_status[256];
 } rs30x_controller_t;
@@ -97,15 +116,26 @@ int rs30x_move_single(rs30x_controller_t *con, uint8_t id, int16_t pos, int16_t 
 int rs30x_move_multi(rs30x_controller_t *con, const rs30x_param_t *params, size_t count);
 
 /**
- * @brief Get servo status.
+ * @brief Send a servo status request without waiting for its reply.
  */
 int rs30x_get_status(rs30x_controller_t *con, uint8_t id);
 
 /**
- * @brief Request and return the servo's present position.
+ * @brief Send a present-position request without waiting for its reply.
  */
-int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
-                       int16_t *pos_current);
+int rs30x_get_position(rs30x_controller_t *con, uint8_t id);
+
+/**
+ * @brief Process currently available reply bytes without waiting.
+ * Call the matching receive function after sending a request. If the reply is
+ * incomplete, partial data is retained so another receive call can continue.
+ * Sending a new request replaces any unfinished reply.
+ * @return RS30X_RECEIVE_COMPLETE when a valid reply is ready,
+ *         RS30X_RECEIVE_PENDING when more reply bytes are needed,
+ *         or RS30X_RECEIVE_ERROR on an I/O or packet validation failure.
+ */
+int rs30x_receive_position(rs30x_controller_t *con, int16_t *pos_current);
+int rs30x_receive_status(rs30x_controller_t *con);
 
 #ifdef __cplusplus
 }

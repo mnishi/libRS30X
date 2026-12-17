@@ -19,12 +19,12 @@
 #define MAX_LOG_ENTRIES 10000
 #define RT_SCHED_POLICY SCHED_RR
 #define RT_SCHED_PRIORITY 40
-#define SERVO_REPLY_DELAY_1MS_VALUE 18
+#define SERVO_REPLY_DELAY_DEFAULT_VALUE 0
 
 typedef struct {
     uint64_t elapsed_us;
     uint64_t command_elapsed_us;
-    uint64_t get_position_duration_us;
+    uint64_t receive_poll_duration_us;
     size_t received_bytes;
     size_t received_data_size;
     uint8_t received_data[RS30X_DIAGNOSTIC_RX_CAPACITY];
@@ -61,6 +61,8 @@ static size_t log_count;
 static size_t dropped_log_entries;
 static struct timespec timeline_start;
 static uint64_t command_elapsed_us;
+static int16_t pending_command_pos;
+static uint64_t pending_command_elapsed_us;
 
 static size_t get_total_periods(void) {
     size_t phase_count = sizeof(command_targets) / sizeof(command_targets[0]);
@@ -86,7 +88,7 @@ static uint64_t elapsed_microseconds(const struct timespec *start,
 }
 
 static void append_log_entry(uint32_t step, uint64_t elapsed_us,
-                             uint64_t sent_us, uint64_t get_position_us,
+                             uint64_t sent_us, uint64_t receive_poll_us,
                              const rs30x_controller_t *controller,
                              int16_t command_pos, int status_ok,
                              int16_t current_pos, int error_number) {
@@ -98,7 +100,7 @@ static void append_log_entry(uint32_t step, uint64_t elapsed_us,
     log_entry_t *entry = &log_buffer[log_count++];
     entry->elapsed_us = elapsed_us;
     entry->command_elapsed_us = sent_us;
-    entry->get_position_duration_us = get_position_us;
+    entry->receive_poll_duration_us = receive_poll_us;
     entry->received_bytes = controller->last_transaction_bytes_received;
     entry->received_data_size = status_ok
         ? 0 : controller->last_transaction_rx_data_size;
@@ -124,49 +126,32 @@ static void set_experiment_error(experiment_t *experiment, int error_code, uint3
 }
 
 static uint32_t step_number = 0;
-static size_t period = 0;
-static size_t phase = 0;
-static size_t phase_count = 0;
 static size_t periods_per_phase;
 static bool run_experiment(evdsptc_event_t *arg) {
     experiment_t *experiment = (experiment_t *)evdsptc_event_getparam(arg);
     rs30x_controller_t *con = experiment->controller;
 
-    phase_count = sizeof(command_targets) / sizeof(command_targets[0]);
     periods_per_phase = STEP_HOLD_MS / CONTROL_PERIOD_MS;
 
-    int16_t command_pos = command_targets[phase];
-
     step_number++;
-
-    if (period == 0 && rs30x_move_single(con, experiment->servo_id, command_pos, -1) < 0) {
-        set_experiment_error(experiment, errno, step_number);
-        return true;
-    }
-    if (period == 0) {
-        struct timespec command_time;
-        if (clock_gettime(CLOCK_MONOTONIC, &command_time) != 0) {
-            set_experiment_error(experiment, errno, step_number);
-            return true;
-        }
-        command_elapsed_us = elapsed_microseconds(&timeline_start, &command_time);
-    }
-
     int status_ok = 0;
     int16_t current_pos = 0;
     int error_number = 0;
-    struct timespec get_position_start;
-    if (clock_gettime(CLOCK_MONOTONIC, &get_position_start) != 0) {
+    struct timespec receive_start;
+    if (clock_gettime(CLOCK_MONOTONIC, &receive_start) != 0) {
         set_experiment_error(experiment, errno, step_number);
         return true;
     }
-    if (rs30x_get_position(con, experiment->servo_id, &current_pos) == 0) {
+    int receive_result = rs30x_receive_position(con, &current_pos);
+    if (receive_result == RS30X_RECEIVE_COMPLETE) {
         status_ok = 1;
-    } else {
+    } else if (receive_result == RS30X_RECEIVE_ERROR) {
         error_number = errno;
+    } else {
+        error_number = EAGAIN;
     }
-    struct timespec get_position_end;
-    if (clock_gettime(CLOCK_MONOTONIC, &get_position_end) != 0) {
+    struct timespec receive_end;
+    if (clock_gettime(CLOCK_MONOTONIC, &receive_end) != 0) {
         set_experiment_error(experiment, errno, step_number);
         return true;
     }
@@ -178,23 +163,43 @@ static bool run_experiment(evdsptc_event_t *arg) {
     }
     append_log_entry(step_number,
                      elapsed_microseconds(&timeline_start, &sample_time),
-                     command_elapsed_us,
-                     elapsed_microseconds(&get_position_start,
-                                          &get_position_end),
-                     con, command_pos, status_ok, current_pos, error_number);
+                     pending_command_elapsed_us,
+                     elapsed_microseconds(&receive_start, &receive_end),
+                     con, pending_command_pos, status_ok, current_pos,
+                     error_number);
 
-    period++;
-    if (period >= periods_per_phase) {
-        phase++;
-        period = 0;
+    if (step_number < get_total_periods()) {
+        size_t next_phase = step_number / periods_per_phase;
+        int16_t next_command = command_targets[next_phase];
+        if (step_number % periods_per_phase == 0) {
+            if (rs30x_move_single(con, experiment->servo_id,
+                                  next_command, -1) < 0) {
+                set_experiment_error(experiment, errno, step_number + 1);
+                return true;
+            }
+            struct timespec command_time;
+            if (clock_gettime(CLOCK_MONOTONIC, &command_time) != 0) {
+                set_experiment_error(experiment, errno, step_number + 1);
+                return true;
+            }
+            command_elapsed_us = elapsed_microseconds(&timeline_start,
+                                                       &command_time);
+        }
+
+        if (rs30x_get_position(con, experiment->servo_id) < 0) {
+            set_experiment_error(experiment, errno, step_number + 1);
+            return true;
+        }
+        pending_command_pos = next_command;
+        pending_command_elapsed_us = command_elapsed_us;
     }
 
-    return phase >= phase_count;
+    return step_number >= get_total_periods();
 }
 
 static void write_csv(uint8_t servo_id) {
     printf("elapsed_ms,command_sent_elapsed_ms,step,servo_id,"
-           "get_position_duration_ms,received_bytes,errno,"
+           "receive_poll_duration_ms,received_bytes,errno,"
            "received_data_hex,received_data_truncated,"
            "command_tenth_deg,current_tenth_deg,status_ok\n");
     for (size_t i = 0; i < log_count; i++) {
@@ -203,7 +208,7 @@ static void write_csv(uint8_t servo_id) {
                (double)entry->elapsed_us / 1000.0,
                (double)entry->command_elapsed_us / 1000.0,
                entry->step, (unsigned int)servo_id,
-               (double)entry->get_position_duration_us / 1000.0,
+               (double)entry->receive_poll_duration_us / 1000.0,
                entry->received_bytes, entry->error_number);
         for (size_t byte = 0; byte < entry->received_data_size; byte++) {
             printf("%02x", entry->received_data[byte]);
@@ -277,7 +282,7 @@ int main(int argc, char *argv[]) {
     pthread_setschedparam(th, SCHED_RR, &param);
 
     if (rs30x_set_reply_delay(&con, experiment.servo_id,
-                              SERVO_REPLY_DELAY_1MS_VALUE) < 0)
+                              SERVO_REPLY_DELAY_DEFAULT_VALUE) < 0)
     {
         set_experiment_error(&experiment, errno, 0);
         goto cleanup;
@@ -300,7 +305,11 @@ cleanup:
     if (experiment.result == 0) {
         if (clock_gettime(CLOCK_MONOTONIC, &timeline_start) != 0) {
             set_experiment_error(&experiment, errno, 0);
+        } else if (rs30x_get_position(&con, experiment.servo_id) < 0) {
+            set_experiment_error(&experiment, errno, 1);
         } else {
+            pending_command_pos = command_targets[0];
+            pending_command_elapsed_us = 0;
             evdsptc_event_init(&ev, run_experiment, (void *)&experiment,
                                false, NULL);
             evdsptc_post(&ctx, &ev);

@@ -34,7 +34,7 @@ The library configures the port for 115200 baud, 8 data bits, no parity, and one
 
 The library does not control GPIO pins or switch the half-duplex bus direction. The interface circuit must handle transmit/receive direction automatically. A manually controlled SN74HC125N direction pin, such as `/1OE` wired to GPIO18, is not supported by the library.
 
-`rs30x_get_position()` requests only the two present-position bytes at memory-map addresses No.42/43. It discards the matching 8-byte request echo, then reads and validates the 10-byte return packet. `rs30x_get_status()` remains available for the No.30–43 range, including the servo's goal position.
+`rs30x_get_position()` and `rs30x_get_status()` only send their requests. Call `rs30x_receive_position()` or `rs30x_receive_status()` separately to process bytes already available; these functions do not wait for data and have no reply timeout. They return `RS30X_RECEIVE_PENDING` when the reply is incomplete and retain the partial data, so the receive call can be repeated. Sending another request replaces any unfinished reply, allowing a periodic loop to continue with its next request. The receive parser discards the matching 8-byte request echo and validates the return packet. Position requests return memory-map addresses No.42/43 (a 10-byte reply), while status requests cover No.30–43 (a 22-byte reply).
 
 ## Examples
 

@@ -9,7 +9,6 @@
 #include <termios.h>
 #include <errno.h>
 #include <poll.h>
-#include <time.h>
 
 #ifndef CRTSCTS
 #ifdef CNEW_RTSCTS
@@ -26,7 +25,6 @@
 #define RS30X_POSITION_DATA_ADDRESS 0x2A
 #define RS30X_POSITION_DATA_SIZE 2
 #define RS30X_POSITION_REPLY_SIZE (7 + RS30X_POSITION_DATA_SIZE + 1)
-#define RS30X_REPLY_TIMEOUT_NS 6000000LL
 
 /* Internal function: Calculate checksum */
 static uint8_t rs30x_calc_checksum(const uint8_t *data, size_t len) {
@@ -38,28 +36,12 @@ static uint8_t rs30x_calc_checksum(const uint8_t *data, size_t len) {
     return sum;
 }
 
-static uint32_t rs30x_elapsed_us(const struct timespec *start,
-                                 const struct timespec *end) {
-    long long elapsed_ns =
-        ((long long)end->tv_sec - (long long)start->tv_sec) * 1000000000LL +
-        ((long long)end->tv_nsec - (long long)start->tv_nsec);
-    if (elapsed_ns <= 0) {
-        return 0;
-    }
-    unsigned long long elapsed_us = (unsigned long long)elapsed_ns / 1000ULL;
-    return elapsed_us > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed_us;
-}
-
 /* Internal function: Send packet */
 static int rs30x_send(rs30x_controller_t *con, const uint8_t *data, size_t len) {
     if (con->serial_fd < 0) {
         // If the serial port is not open, return success as a mock
         return 0;
     }
-    if (tcflush(con->serial_fd, TCIFLUSH) != 0) {
-        return -1;
-    }
-
     size_t total_written = 0;
     while (total_written < len) {
         ssize_t written = write(con->serial_fd, data + total_written,
@@ -112,7 +94,7 @@ int rs30x_init(rs30x_controller_t *con, const char *device) {
         tty.c_lflag = 0;                // no signaling chars, no echo, no canonical processing
         tty.c_oflag = 0;                // no remapping, no delays
         tty.c_cc[VMIN]  = 0;            // read doesn't block
-        tty.c_cc[VTIME] = 0;            // Status reads use poll with a bounded timeout.
+        tty.c_cc[VTIME] = 0;            // Reads return immediately when no bytes are available.
 
         tty.c_cflag |= (CLOCAL | CREAD);// ignore modem controls, enable reading
         tty.c_cflag &= ~(PARENB | PARODD); // 0 parity
@@ -292,120 +274,151 @@ int rs30x_move_multi(rs30x_controller_t *con, const rs30x_param_t *params, size_
     return rs30x_send(con, packet, idx);
 }
 
-static int rs30x_receive_reply(rs30x_controller_t *con, uint8_t id,
-                               const uint8_t *request, size_t request_size,
-                               uint8_t *reply, size_t reply_size,
-                               size_t reply_data_size) {
+static int rs30x_begin_reply(rs30x_controller_t *con, uint8_t id,
+                             const uint8_t *request, size_t reply_size,
+                             size_t reply_data_size, int reply_type) {
+    memcpy(con->pending_request, request, RS30X_REQUEST_SIZE);
+    con->pending_request_size = RS30X_REQUEST_SIZE;
+    con->pending_reply_size = reply_size;
+    con->pending_reply_data_size = reply_data_size;
+    con->pending_reply_bytes = 0;
+    con->pending_echo_window_size = 0;
+    memset(con->pending_echo_window, 0, sizeof(con->pending_echo_window));
+    con->pending_id = id;
+    con->pending_address = request[4];
+    con->pending_echo_found = 0;
+    con->pending_reply_type = reply_type;
+    con->pending_reply_active = 1;
     con->status_bytes_received = 0;
     con->last_transaction_bytes_received = 0;
     con->last_transaction_rx_data_size = 0;
     con->last_transaction_rx_data_truncated = 0;
     if (con->serial_fd < 0) {
-        memset(reply, 0, reply_size);
-        reply[0] = 0xFD;
-        reply[1] = 0xDF;
-        reply[2] = id;
-        reply[4] = request[4];
-        reply[5] = (uint8_t)reply_data_size;
-        reply[6] = 0x01;
-        reply[reply_size - 1] = rs30x_calc_checksum(reply, reply_size - 1);
+        memset(con->pending_reply, 0, reply_size);
+        con->pending_reply[0] = 0xFD;
+        con->pending_reply[1] = 0xDF;
+        con->pending_reply[2] = id;
+        con->pending_reply[4] = request[4];
+        con->pending_reply[5] = (uint8_t)reply_data_size;
+        con->pending_reply[6] = 0x01;
+        con->pending_reply[reply_size - 1] =
+            rs30x_calc_checksum(con->pending_reply, reply_size - 1);
         con->status_bytes_received = reply_size;
-        con->last_transaction_bytes_received = request_size + reply_size;
-        return 0;
+        con->last_transaction_bytes_received =
+            RS30X_REQUEST_SIZE + reply_size;
+        con->pending_echo_found = 1;
+        con->pending_reply_bytes = reply_size;
+    }
+    return 0;
+}
+
+static int rs30x_receive_pending(rs30x_controller_t *con, int expected_type) {
+    if (!con->pending_reply_active ||
+        con->pending_reply_type != expected_type) {
+        errno = ENODATA;
+        return RS30X_RECEIVE_ERROR;
     }
 
-    uint8_t echo_window[request_size];
-    size_t echo_window_size = 0;
-    size_t reply_bytes_received = 0;
-    int request_echo_found = 0;
-    struct timespec read_start;
-    if (clock_gettime(CLOCK_MONOTONIC, &read_start) != 0) {
-        return -1;
-    }
+    if (con->serial_fd >= 0) {
+        size_t bytes_this_call = 0;
+        while (bytes_this_call < 256) {
+            struct pollfd pfd = {
+                .fd = con->serial_fd,
+                .events = POLLIN,
+                .revents = 0
+            };
+            int ready = poll(&pfd, 1, 0);
+            if (ready < 0 && errno == EINTR) {
+                continue;
+            }
+            if (ready < 0) {
+                con->pending_reply_active = 0;
+                return RS30X_RECEIVE_ERROR;
+            }
+            if (ready == 0) {
+                break;
+            }
 
-    while (!request_echo_found || reply_bytes_received < reply_size) {
-        struct timespec now;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-            return -1;
-        }
-        long long elapsed_ns =
-            ((long long)now.tv_sec - (long long)read_start.tv_sec) * 1000000000LL +
-            ((long long)now.tv_nsec - (long long)read_start.tv_nsec);
-        long long remaining_ns = RS30X_REPLY_TIMEOUT_NS - elapsed_ns;
-        if (remaining_ns <= 0) {
-            break;
-        }
+            uint8_t incoming[64];
+            ssize_t received = read(con->serial_fd, incoming, sizeof(incoming));
+            if (received < 0 && errno == EINTR) {
+                continue;
+            }
+            if (received < 0) {
+                con->pending_reply_active = 0;
+                return RS30X_RECEIVE_ERROR;
+            }
+            if (received == 0) {
+                break;
+            }
+            bytes_this_call += (size_t)received;
 
-        int timeout_ms = (int)((remaining_ns + 999999LL) / 1000000LL);
-        struct pollfd pfd;
-        pfd.fd = con->serial_fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int ready = poll(&pfd, 1, timeout_ms);
-        if (ready < 0 && errno == EINTR) {
-            continue;
-        }
-        if (ready < 0) {
-            return -1;
-        }
-        if (ready == 0) {
-            break;
-        }
+            con->last_transaction_bytes_received += (size_t)received;
+            size_t rx_available = RS30X_DIAGNOSTIC_RX_CAPACITY -
+                                  con->last_transaction_rx_data_size;
+            size_t rx_to_copy = (size_t)received < rx_available
+                ? (size_t)received : rx_available;
+            memcpy(con->last_transaction_rx_data +
+                       con->last_transaction_rx_data_size,
+                   incoming, rx_to_copy);
+            con->last_transaction_rx_data_size += rx_to_copy;
+            if (rx_to_copy < (size_t)received) {
+                con->last_transaction_rx_data_truncated = 1;
+            }
 
-        uint8_t incoming[64];
-        ssize_t received = read(con->serial_fd, incoming, sizeof(incoming));
-        if (received < 0 && errno == EINTR) {
-            continue;
-        }
-        if (received < 0) {
-            return -1;
-        }
-        if (received == 0) {
-            break;
-        }
-
-        con->last_transaction_bytes_received += (size_t)received;
-        size_t rx_available = RS30X_DIAGNOSTIC_RX_CAPACITY -
-                              con->last_transaction_rx_data_size;
-        size_t rx_to_copy = (size_t)received < rx_available
-            ? (size_t)received : rx_available;
-        memcpy(con->last_transaction_rx_data +
-                   con->last_transaction_rx_data_size,
-               incoming, rx_to_copy);
-        con->last_transaction_rx_data_size += rx_to_copy;
-        if (rx_to_copy < (size_t)received) {
-            con->last_transaction_rx_data_truncated = 1;
-        }
-        for (ssize_t i = 0; i < received; i++) {
-            if (!request_echo_found) {
-                if (echo_window_size == request_size) {
-                    memmove(echo_window, echo_window + 1, request_size - 1);
-                    echo_window_size--;
+            for (ssize_t i = 0; i < received; i++) {
+                if (!con->pending_echo_found) {
+                    if (con->pending_echo_window_size ==
+                        con->pending_request_size) {
+                        memmove(con->pending_echo_window,
+                                con->pending_echo_window + 1,
+                                con->pending_request_size - 1);
+                        con->pending_echo_window_size--;
+                    }
+                    con->pending_echo_window[con->pending_echo_window_size++] =
+                        incoming[i];
+                    if (con->pending_echo_window_size ==
+                            con->pending_request_size &&
+                        memcmp(con->pending_echo_window,
+                               con->pending_request,
+                               con->pending_request_size) == 0) {
+                        con->pending_echo_found = 1;
+                        con->pending_echo_window_size = 0;
+                    }
+                } else if (con->pending_reply_bytes <
+                           con->pending_reply_size) {
+                    con->pending_reply[con->pending_reply_bytes++] =
+                        incoming[i];
+                    con->status_bytes_received = con->pending_reply_bytes;
                 }
-                echo_window[echo_window_size++] = incoming[i];
-                if (echo_window_size == request_size &&
-                    memcmp(echo_window, request, request_size) == 0) {
-                    request_echo_found = 1;
-                    echo_window_size = 0;
-                }
-            } else if (reply_bytes_received < reply_size) {
-                reply[reply_bytes_received++] = incoming[i];
-                con->status_bytes_received = reply_bytes_received;
+            }
+
+            if (con->pending_echo_found &&
+                con->pending_reply_bytes >= con->pending_reply_size) {
+                break;
             }
         }
     }
 
-    if (!request_echo_found || reply_bytes_received < reply_size) {
-        errno = ETIMEDOUT;
-        return -1;
+    if (con->pending_echo_found &&
+        con->pending_reply_bytes >= con->pending_reply_size) {
+        uint8_t *reply = con->pending_reply;
+        if (reply[0] != 0xFD || reply[1] != 0xDF ||
+            reply[2] != con->pending_id ||
+            reply[4] != con->pending_address ||
+            reply[5] != con->pending_reply_data_size || reply[6] != 0x01 ||
+            rs30x_calc_checksum(reply, con->pending_reply_size - 1) !=
+                reply[con->pending_reply_size - 1]) {
+            con->pending_reply_active = 0;
+            errno = EPROTO;
+            return RS30X_RECEIVE_ERROR;
+        }
+        con->pending_reply_active = 0;
+        return RS30X_RECEIVE_COMPLETE;
     }
-    if (reply[0] != 0xFD || reply[1] != 0xDF || reply[2] != id ||
-        reply[5] != reply_data_size || reply[6] != 0x01 ||
-        rs30x_calc_checksum(reply, reply_size - 1) != reply[reply_size - 1]) {
-        errno = EPROTO;
-        return -1;
-    }
-    return 0;
+
+    /* Keep partial bytes so another receive call can continue parsing them. */
+    return RS30X_RECEIVE_PENDING;
 }
 
 int rs30x_get_status(rs30x_controller_t *con, uint8_t id) {
@@ -422,24 +435,11 @@ int rs30x_get_status(rs30x_controller_t *con, uint8_t id) {
     if (rs30x_send(con, packet, sizeof(packet)) < 0) {
         return -1;
     }
-
-    uint8_t reply[RS30X_STATUS_REPLY_SIZE];
-    if (rs30x_receive_reply(con, id, packet, sizeof(packet), reply,
-                            sizeof(reply), RS30X_STATUS_DATA_SIZE) < 0) {
-        return -1;
-    }
-    if (reply[4] != RS30X_STATUS_DATA_ADDRESS) {
-        errno = EPROTO;
-        return -1;
-    }
-
-    memcpy(con->status[id], reply + 7, RS30X_STATUS_DATA_SIZE);
-    con->has_status[id] = 1;
-    return 0;
+    return rs30x_begin_reply(con, id, packet, RS30X_STATUS_REPLY_SIZE,
+                             RS30X_STATUS_DATA_SIZE, 2);
 }
 
-int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
-                       int16_t *pos_current) {
+int rs30x_get_position(rs30x_controller_t *con, uint8_t id) {
     con->last_transaction_bytes_received = 0;
     con->last_transaction_rx_data_size = 0;
     con->last_transaction_rx_data_truncated = 0;
@@ -455,43 +455,37 @@ int rs30x_get_position(rs30x_controller_t *con, uint8_t id,
     packet[6] = 0x00;
     packet[7] = rs30x_calc_checksum(packet, 7);
 
-    struct timespec stage_start;
-    struct timespec stage_end;
-    if (clock_gettime(CLOCK_MONOTONIC, &stage_start) != 0) {
+    if (rs30x_send(con, packet, sizeof(packet)) < 0) {
         return -1;
     }
-    int send_result = rs30x_send(con, packet, sizeof(packet));
-    if (clock_gettime(CLOCK_MONOTONIC, &stage_end) != 0) {
+    if (rs30x_begin_reply(con, id, packet, RS30X_POSITION_REPLY_SIZE,
+                          RS30X_POSITION_DATA_SIZE, 1) < 0) {
         return -1;
     }
-    con->last_position_send_us = rs30x_elapsed_us(&stage_start, &stage_end);
-    if (send_result < 0) {
-        return -1;
-    }
+    con->last_position_send_us = 0;
+    return 0;
+}
 
-    uint8_t reply[RS30X_POSITION_REPLY_SIZE];
-    if (clock_gettime(CLOCK_MONOTONIC, &stage_start) != 0) {
-        return -1;
+int rs30x_receive_position(rs30x_controller_t *con, int16_t *pos_current) {
+    int result = rs30x_receive_pending(con, 1);
+    if (result != RS30X_RECEIVE_COMPLETE) {
+        return result;
     }
-    int receive_result = rs30x_receive_reply(
-        con, id, packet, sizeof(packet), reply, sizeof(reply),
-        RS30X_POSITION_DATA_SIZE);
-    if (clock_gettime(CLOCK_MONOTONIC, &stage_end) != 0) {
-        return -1;
-    }
-    con->last_position_reply_us = rs30x_elapsed_us(&stage_start, &stage_end);
-    if (receive_result < 0) {
-        return -1;
-    }
-    if (reply[4] != RS30X_POSITION_DATA_ADDRESS) {
-        errno = EPROTO;
-        return -1;
-    }
-
-    uint16_t raw_position = (uint16_t)reply[7] |
-                            ((uint16_t)reply[8] << 8);
+    uint16_t raw_position = (uint16_t)con->pending_reply[7] |
+                            ((uint16_t)con->pending_reply[8] << 8);
     if (pos_current != NULL) {
         *pos_current = (int16_t)raw_position;
     }
-    return 0;
+    return result;
+}
+
+int rs30x_receive_status(rs30x_controller_t *con) {
+    int result = rs30x_receive_pending(con, 2);
+    if (result != RS30X_RECEIVE_COMPLETE) {
+        return result;
+    }
+    memcpy(con->status[con->pending_id], con->pending_reply + 7,
+           RS30X_STATUS_DATA_SIZE);
+    con->has_status[con->pending_id] = 1;
+    return result;
 }

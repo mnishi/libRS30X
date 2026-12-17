@@ -1,9 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
 #include "rs30x.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 int main(int argc, char *argv[]) {
     char *end = NULL;
@@ -32,7 +34,22 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (rs30x_get_position(&con, id, &current_position) < 0) {
+    if (rs30x_get_position(&con, id) < 0) {
+        perror("Failed to send position request");
+        rs30x_close(&con);
+        return 1;
+    }
+
+    int receive_result;
+    do {
+        receive_result = rs30x_receive_position(&con, &current_position);
+        if (receive_result == RS30X_RECEIVE_PENDING) {
+            const struct timespec pause = {0, 100000L};
+            nanosleep(&pause, NULL);
+        }
+    } while (receive_result == RS30X_RECEIVE_PENDING);
+
+    if (receive_result != RS30X_RECEIVE_COMPLETE) {
         int saved_errno = errno;
         fprintf(stderr, "Failed to read servo position: received %zu/10 reply bytes",
                 con.status_bytes_received);

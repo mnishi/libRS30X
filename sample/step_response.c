@@ -20,7 +20,7 @@
 #define MAX_LOG_ENTRIES 10000
 #define RT_SCHED_POLICY SCHED_RR
 #define RT_SCHED_PRIORITY 40
-#define SERVO_REPLY_DELAY_DEFAULT_VALUE 0
+#define SERVO_REPLY_DELAY_DEFAULT_VALUE 8
 
 typedef struct {
     uint64_t elapsed_us;

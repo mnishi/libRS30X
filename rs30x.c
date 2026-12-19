@@ -146,6 +146,39 @@ int rs30x_set_reply_delay(rs30x_controller_t *con, uint8_t id, uint8_t delay) {
     return rs30x_send(con, packet, 9);
 }
 
+static int rs30x_write_memory_map(rs30x_controller_t *con, uint8_t id,
+                                  uint8_t address, const uint8_t *data,
+                                  size_t data_size) {
+    uint8_t packet[12];
+    packet[0] = 0xFA;
+    packet[1] = 0xAF;
+    packet[2] = id;
+    packet[3] = 0x00;
+    packet[4] = address;
+    packet[5] = (uint8_t)data_size;
+    packet[6] = 0x01;
+    memcpy(packet + 7, data, data_size);
+    packet[7 + data_size] = rs30x_calc_checksum(packet, 7 + data_size);
+    return rs30x_send(con, packet, 8 + data_size);
+}
+
+int rs30x_set_compliance_slope(rs30x_controller_t *con, uint8_t id,
+                               uint8_t cw, uint8_t ccw) {
+    const uint8_t data[] = {cw, ccw};
+    return rs30x_write_memory_map(con, id, 0x1A, data, sizeof(data));
+}
+
+int rs30x_set_punch(rs30x_controller_t *con, uint8_t id, uint16_t punch) {
+    if (punch > 10000) {
+        errno = ERANGE;
+        return -1;
+    }
+    const uint8_t data[] = {
+        (uint8_t)(punch & 0xFF), (uint8_t)(punch >> 8)
+    };
+    return rs30x_write_memory_map(con, id, 0x1C, data, sizeof(data));
+}
+
 int rs30x_set_servo_id(rs30x_controller_t *con, uint8_t id, uint8_t dest) {
     uint8_t packet[9];
     packet[0] = 0xFA;

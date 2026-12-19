@@ -26,6 +26,9 @@
 # Generated measurement logs
 *.csv
 
+# Local Python environments
+.venv/
+
 # Crash dumps
 /core
 /core.*

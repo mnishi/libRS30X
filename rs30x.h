@@ -80,6 +80,22 @@ int rs30x_init_mem_map(rs30x_controller_t *con, uint8_t id);
 int rs30x_set_reply_delay(rs30x_controller_t *con, uint8_t id, uint8_t delay);
 
 /**
+ * @brief Set clockwise and counterclockwise compliance slopes.
+ * @param cw Clockwise slope in degrees (0 to 255).
+ * @param ccw Counterclockwise slope in degrees (0 to 255).
+ * Settings are not committed to Flash ROM.
+ */
+int rs30x_set_compliance_slope(rs30x_controller_t *con, uint8_t id,
+                               uint8_t cw, uint8_t ccw);
+
+/**
+ * @brief Set the punch value.
+ * @param punch Punch in 0.01% of maximum torque (0 to 10000).
+ * Settings are not committed to Flash ROM.
+ */
+int rs30x_set_punch(rs30x_controller_t *con, uint8_t id, uint16_t punch);
+
+/**
  * @brief Set servo ID.
  */
 int rs30x_set_servo_id(rs30x_controller_t *con, uint8_t id, uint8_t dest);

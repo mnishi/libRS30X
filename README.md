@@ -8,7 +8,7 @@ A C library and command-line examples for controlling Kondo RS30x servos, includ
 - GNU Make
 - POSIX-compatible operating system with serial port support
 
-There are no Python runtime or package dependencies.
+The C library has no Python runtime or package dependencies. The optional MuJoCo comparison sample requires the `mujoco` Python package.
 
 ## Build
 
@@ -16,7 +16,7 @@ There are no Python runtime or package dependencies.
 make
 ```
 
-This builds `libRS30X.a` and four sample programs. To remove generated binaries and object files:
+This builds `libRS30X.a`. Build the sample programs with `make all`. To remove generated binaries and object files:
 
 ```sh
 make clean
@@ -47,13 +47,28 @@ The library does not control GPIO pins or switch the half-duplex bus direction. 
 
 The movement samples can move hardware. Connect the intended device and verify the servo IDs and movement ranges before running them. `get_status` only requests and prints the selected servo's current and target positions; it does not send a movement command. The default servo ID is 1.
 
-The step-response sample runs a sequence (`0°`, `+30°`, `-30°`, `0°`), holding each setpoint for 500 ms. It samples one servo every 10 ms on an absolute `CLOCK_MONOTONIC` schedule in a pthread, producing 200 log records. A movement command is sent at each phase transition; the held setpoint is recorded on every sample row. The thread requests `SCHED_RR` priority 40; if the system does not allow that priority, it prints a warning and continues with the default scheduler. It stores up to 10,000 log records in a static buffer and performs no log-file output. CSV is written by the main thread after the periodic thread exits. The default servo ID is 1. For example, select servo 3 and save its log with:
+The step-response sample runs a sequence (`0°`, `+3°`, `-3°`, `0°`), holding each setpoint for 500 ms. It samples one servo every 10 ms on an absolute `CLOCK_MONOTONIC` schedule in a pthread, producing 200 log records. A movement command is sent at each phase transition; the held setpoint is recorded on every sample row. The thread requests `SCHED_RR` priority 40; if the system does not allow that priority, it prints a warning and continues with the default scheduler. It stores up to 10,000 log records in a static buffer and performs no log-file output. CSV is written by the main thread after the periodic thread exits. The default servo ID is 1. For example, select servo 3 and save its log with:
 
 ```sh
 ./sample/step_response 3 > step_response.csv
 ```
 
-The CSV records monotonic sample time, the time the movement command finished transmitting, step number, servo ID, commanded position, measured current position, status success, scheduler start lateness, and separate position-request send and reply-read durations. The commanded position is the experiment setpoint; communication and status-read delay are reflected by the difference between command-send and sample timestamps. Timed-out position reads are marked with `nan` and `status_ok=0`.
+The CSV records monotonic sample time, the last movement-command time, step number, servo ID, receive polling duration, received byte count and error number, optional received-data diagnostics, commanded position, measured current position, and status success. A pending or invalid response is marked with `nan` and `status_ok=0`.
+
+Before the measurement starts, the step-response sample writes compliance slope `0x06` to both CW and CCW settings. The setting remains in the servo's working memory and is not committed to Flash ROM. The library also provides `rs30x_set_compliance_slope()` and `rs30x_set_punch()` for changing these parameters explicitly.
+
+## Compare a MuJoCo step response
+
+`sample/mujoco_step_response.py` runs the same four 500 ms phases (`0°`, `+3°`, `-3°`, `0°`) and samples the selected hinge joint every 10 ms. It writes a CSV with the same core columns as the hardware log, so the two files can be plotted or analyzed together. The bundled `sample/mujoco_step_response.xml` is a minimal model using the `roll` joint and geometry shown in the project model. Its position actuator gains are supplied on the command line rather than fixed in the XML.
+
+Install the Python binding into the existing virtual environment, then run with candidate MuJoCo actuator gains:
+
+```sh
+.venv/bin/pip install mujoco
+.venv/bin/python sample/mujoco_step_response.py --kp 0.75 --kv 0.017 > mujoco_step_response.csv
+```
+
+The gains are in MuJoCo's actuator units. To use the full robot model, pass its XML and the corresponding joint and position actuator names with `--model`, `--joint`, and `--actuator`. An optional `--command-delay-ms` delays setpoint changes in 10 ms increments; it defaults to zero. This represents an explicit command delay and is separate from the position actuator's `kp` and `kv`.
 
 ## Use the library
 

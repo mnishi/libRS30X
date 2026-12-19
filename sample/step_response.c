@@ -21,6 +21,7 @@
 #define RT_SCHED_POLICY SCHED_RR
 #define RT_SCHED_PRIORITY 40
 #define SERVO_REPLY_DELAY_DEFAULT_VALUE 8
+#define SERVO_COMPLIANCE_SLOPE 0x06
 
 typedef struct {
     uint64_t elapsed_us;
@@ -281,6 +282,13 @@ int main(int argc, char *argv[]) {
     th = evdsptc_getthreads(&ctx)[0];
     param.sched_priority = RT_SCHED_PRIORITY;
     pthread_setschedparam(th, SCHED_RR, &param);
+
+    if (rs30x_set_compliance_slope(&con, experiment.servo_id,
+                                   SERVO_COMPLIANCE_SLOPE,
+                                   SERVO_COMPLIANCE_SLOPE) < 0) {
+        set_experiment_error(&experiment, errno, 0);
+        goto cleanup;
+    }
 
     if (rs30x_set_reply_delay(&con, experiment.servo_id,
                               SERVO_REPLY_DELAY_DEFAULT_VALUE) < 0)

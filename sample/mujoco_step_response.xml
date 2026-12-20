@@ -1,0 +1,31 @@
+<mujoco model="libRS30X_step_response">
+    <compiler angle="degree"/>
+    <option timestep="0.001" gravity="0 0 0" integrator="implicitfast"/>
+
+    <worldbody>
+        <body name="roll_frame" pos="0 0 0.1">
+            <joint name="roll"
+                   type="hinge"
+                   axis="1 0 0"
+                   limited="true"
+                   range="-80 80"
+                   damping="0"/>
+            <geom name="roll_axis_geom"
+                  type="cylinder"
+                  size="0.01 0.015"
+                  pos="0 0 0"
+                  euler="0 90 0"
+                  mass="0.021"
+                  rgba="0.5 0.5 0.5 1"/>
+        </body>
+    </worldbody>
+
+    <actuator>
+        <position name="roll_position"
+                  joint="roll"
+                  kp="1"
+                  kv="0.05"
+                  ctrlrange="-80 80"
+                  ctrllimited="true"/>
+    </actuator>
+</mujoco>

@@ -55,7 +55,7 @@ static evdsptc_context_t ctx;
 static evdsptc_event_t ev;
 
 static const int16_t command_targets[] = {
-    0, 300, -300, 0
+    0, 30, -30, 0
 };
 
 static log_entry_t log_buffer[MAX_LOG_ENTRIES];

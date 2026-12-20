@@ -43,6 +43,7 @@ The library does not control GPIO pins or switch the half-duplex bus direction. 
 ./sample/change_servo_id 2 [src_id]
 ./sample/step_response [servo_id]
 ./sample/get_status [servo_id]
+./sample/interpolate [servo_id]
 ```
 
 The movement samples can move hardware. Connect the intended device and verify the servo IDs and movement ranges before running them. `get_status` only requests and prints the selected servo's current and target positions; it does not send a movement command. The default servo ID is 1.
@@ -56,6 +57,8 @@ The step-response sample runs a sequence (`0°`, `+3°`, `-3°`, `0°`), holding
 The CSV records monotonic sample time, the last movement-command time, step number, servo ID, receive polling duration, received byte count and error number, optional received-data diagnostics, commanded position, measured current position, and status success. A pending or invalid response is marked with `nan` and `status_ok=0`.
 
 Before the measurement starts, the step-response sample writes compliance slope `0x06` to both CW and CCW settings. The setting remains in the servo's working memory and is not committed to Flash ROM. The library also provides `rs30x_set_compliance_slope()` and `rs30x_set_punch()` for changing these parameters explicitly.
+
+The interpolation sample follows the Python profile at a 10 ms control period for one servo. Each cycle polls the position reply and sends the next interpolated movement command followed by a position request, even if the previous reply is still pending. A pending sample is logged with `current_tenth_deg=nan` and `status_ok=0`; the new position request replaces the unfinished reply. It uses the same startup settings as `step_response`: compliance slope `0x06`, reply delay value `8`, and torque on. The target sequence reaches ±150°; check that the selected servo and attached mechanism can safely travel through that range before running it.
 
 ## Compare a MuJoCo step response
 

@@ -52,7 +52,7 @@ typedef struct {
     int pending_echo_found;
     int pending_reply_active;
     int pending_reply_type;
-    uint8_t status[256][14]; // Memory map bytes 30 through 43
+    uint8_t status[256][12]; // Memory map bytes 42 through 53
     int has_status[256];
 } rs30x_controller_t;
 

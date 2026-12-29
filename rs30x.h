@@ -10,12 +10,23 @@ extern "C" {
 
 #define RS30X_BAUDRATE 115200
 #define RS30X_DIAGNOSTIC_RX_CAPACITY 128
-#define RS30X_REQUEST_PACKET_CAPACITY 8
-#define RS30X_REPLY_PACKET_CAPACITY 22
+#define RS30X_REQUEST_PACKET_CAPACITY 16
+#define RS30X_REPLY_PACKET_CAPACITY 80
 
 #define RS30X_RECEIVE_ERROR (-1)
 #define RS30X_RECEIVE_PENDING 0
 #define RS30X_RECEIVE_COMPLETE 1
+
+typedef enum {
+    RS30X_REPLY_NONE = 0x00,
+    RS30X_REPLY_ACK = 0x01,
+    RS30X_REPLY_MEM_00_29 = 0x03,
+    RS30X_REPLY_MEM_30_59 = 0x05,
+    RS30X_REPLY_MEM_20_29 = 0x07,
+    RS30X_REPLY_MEM_42_59 = 0x09,
+    RS30X_REPLY_MEM_30_41 = 0x0B,
+    RS30X_REPLY_MEM_60_127 = 0x0D
+} rs30x_reply_mode_t;
 
 /**
  * @brief Servo parameter structure for simultaneous multi-servo movement.
@@ -125,6 +136,27 @@ int rs30x_torque_off(rs30x_controller_t *con, uint8_t id);
  * @param time Movement time in ms (-1 for default/unspecified).
  */
 int rs30x_move_single(rs30x_controller_t *con, uint8_t id, int16_t pos, int16_t time);
+
+/**
+ * @brief Move a single servo and request a reply in the same packet.
+ * @param reply_flags One of rs30x_reply_mode_t.
+ * @return 0 on successful send, -1 on failure.
+ */
+int rs30x_move_single_with_reply(rs30x_controller_t *con, uint8_t id,
+                                 int16_t pos, int16_t time,
+                                 uint8_t reply_flags);
+
+/**
+ * @brief Process currently available bytes from a move reply without waiting.
+ * @param out_flags Optional reply packet flags output.
+ * @param out_data Reply payload destination.
+ * @param inout_data_len Payload capacity on input and actual/required size on output.
+ *        If the capacity is too small, ENOSPC is returned and the pending reply
+ *        remains available for a retry with a larger buffer.
+ * @return RS30X_RECEIVE_COMPLETE, RS30X_RECEIVE_PENDING, or RS30X_RECEIVE_ERROR.
+ */
+int rs30x_receive_move_reply(rs30x_controller_t *con, uint8_t *out_flags,
+                             uint8_t *out_data, size_t *inout_data_len);
 
 /**
  * @brief Move multiple servos simultaneously using a long packet.

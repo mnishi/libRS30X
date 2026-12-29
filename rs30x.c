@@ -25,6 +25,7 @@
 #define RS30X_POSITION_DATA_ADDRESS 0x2A
 #define RS30X_POSITION_DATA_SIZE 2
 #define RS30X_POSITION_REPLY_SIZE (7 + RS30X_POSITION_DATA_SIZE + 1)
+#define RS30X_MOVE_REPLY_TYPE 3
 
 /* Internal function: Calculate checksum */
 static uint8_t rs30x_calc_checksum(const uint8_t *data, size_t len) {
@@ -35,6 +36,12 @@ static uint8_t rs30x_calc_checksum(const uint8_t *data, size_t len) {
     }
     return sum;
 }
+
+static int rs30x_begin_reply(rs30x_controller_t *con, uint8_t id,
+                             const uint8_t *request, size_t request_size,
+                             size_t reply_size, size_t reply_data_size,
+                             int reply_type);
+static int rs30x_reply_data_size(uint8_t reply_flags, size_t *data_size);
 
 /* Internal function: Send packet */
 static int rs30x_send(rs30x_controller_t *con, const uint8_t *data, size_t len) {
@@ -248,6 +255,18 @@ int rs30x_torque_off(rs30x_controller_t *con, uint8_t id) {
 }
 
 int rs30x_move_single(rs30x_controller_t *con, uint8_t id, int16_t pos, int16_t time) {
+    return rs30x_move_single_with_reply(con, id, pos, time, RS30X_REPLY_NONE);
+}
+
+int rs30x_move_single_with_reply(rs30x_controller_t *con, uint8_t id,
+                                 int16_t pos, int16_t time,
+                                 uint8_t reply_flags) {
+    size_t reply_data_size = 0;
+    if (reply_flags != RS30X_REPLY_NONE &&
+        rs30x_reply_data_size(reply_flags, &reply_data_size) < 0) {
+        return -1;
+    }
+
     uint8_t datlen = (time != -1) ? 4 : 2;
 
     uint8_t packet[16];
@@ -255,7 +274,7 @@ int rs30x_move_single(rs30x_controller_t *con, uint8_t id, int16_t pos, int16_t 
     packet[idx++] = 0xFA;
     packet[idx++] = 0xAF;
     packet[idx++] = id;
-    packet[idx++] = 0x00;
+    packet[idx++] = reply_flags;
     packet[idx++] = 0x1E;
     packet[idx++] = datlen;
     packet[idx++] = 0x01; // count
@@ -271,7 +290,40 @@ int rs30x_move_single(rs30x_controller_t *con, uint8_t id, int16_t pos, int16_t 
     packet[idx] = rs30x_calc_checksum(packet, idx);
     idx++;
 
-    return rs30x_send(con, packet, idx);
+    if (rs30x_send(con, packet, idx) < 0) {
+        con->pending_reply_active = 0;
+        return -1;
+    }
+
+    if (reply_flags == RS30X_REPLY_NONE) {
+        con->pending_reply_active = 0;
+        return 0;
+    }
+
+    if (rs30x_begin_reply(con, id, packet, idx, 8 + reply_data_size,
+                          reply_data_size, RS30X_MOVE_REPLY_TYPE) < 0) {
+        con->pending_reply_active = 0;
+        return -1;
+    }
+
+    if (con->serial_fd < 0) {
+        size_t position_offset;
+        int has_position = 1;
+        switch (reply_flags) {
+        case RS30X_REPLY_MEM_00_29: has_position = 0; position_offset = 0; break;
+        case RS30X_REPLY_MEM_30_59: position_offset = 12; break;
+        case RS30X_REPLY_MEM_42_59: position_offset = 0; break;
+        default: has_position = 0; position_offset = 0; break;
+        }
+        if (has_position && position_offset + 1 < reply_data_size) {
+            con->pending_reply[7 + position_offset] = (uint8_t)(pos & 0xFF);
+            con->pending_reply[8 + position_offset] = (uint8_t)((pos >> 8) & 0xFF);
+            con->pending_reply[con->pending_reply_size - 1] =
+                rs30x_calc_checksum(con->pending_reply,
+                                    con->pending_reply_size - 1);
+        }
+    }
+    return 0;
 }
 
 int rs30x_move_multi(rs30x_controller_t *con, const rs30x_param_t *params, size_t count) {
@@ -308,10 +360,16 @@ int rs30x_move_multi(rs30x_controller_t *con, const rs30x_param_t *params, size_
 }
 
 static int rs30x_begin_reply(rs30x_controller_t *con, uint8_t id,
-                             const uint8_t *request, size_t reply_size,
-                             size_t reply_data_size, int reply_type) {
-    memcpy(con->pending_request, request, RS30X_REQUEST_SIZE);
-    con->pending_request_size = RS30X_REQUEST_SIZE;
+                             const uint8_t *request, size_t request_size,
+                             size_t reply_size, size_t reply_data_size,
+                             int reply_type) {
+    if (request_size > sizeof(con->pending_request) ||
+        reply_size > sizeof(con->pending_reply)) {
+        errno = ENOSPC;
+        return -1;
+    }
+    memcpy(con->pending_request, request, request_size);
+    con->pending_request_size = request_size;
     con->pending_reply_size = reply_size;
     con->pending_reply_data_size = reply_data_size;
     con->pending_reply_bytes = 0;
@@ -331,6 +389,7 @@ static int rs30x_begin_reply(rs30x_controller_t *con, uint8_t id,
         con->pending_reply[0] = 0xFD;
         con->pending_reply[1] = 0xDF;
         con->pending_reply[2] = id;
+        con->pending_reply[3] = 0x00;
         con->pending_reply[4] = request[4];
         con->pending_reply[5] = (uint8_t)reply_data_size;
         con->pending_reply[6] = 0x01;
@@ -338,11 +397,26 @@ static int rs30x_begin_reply(rs30x_controller_t *con, uint8_t id,
             rs30x_calc_checksum(con->pending_reply, reply_size - 1);
         con->status_bytes_received = reply_size;
         con->last_transaction_bytes_received =
-            RS30X_REQUEST_SIZE + reply_size;
+            request_size + reply_size;
         con->pending_echo_found = 1;
         con->pending_reply_bytes = reply_size;
     }
     return 0;
+}
+
+static int rs30x_reply_data_size(uint8_t reply_flags, size_t *data_size) {
+    switch (reply_flags) {
+    case RS30X_REPLY_ACK: *data_size = 1; return 0;
+    case RS30X_REPLY_MEM_00_29: *data_size = 30; return 0;
+    case RS30X_REPLY_MEM_30_59: *data_size = 30; return 0;
+    case RS30X_REPLY_MEM_20_29: *data_size = 10; return 0;
+    case RS30X_REPLY_MEM_42_59: *data_size = 18; return 0;
+    case RS30X_REPLY_MEM_30_41: *data_size = 12; return 0;
+    case RS30X_REPLY_MEM_60_127: *data_size = 68; return 0;
+    default:
+        errno = EINVAL;
+        return -1;
+    }
 }
 
 static int rs30x_receive_pending(rs30x_controller_t *con, int expected_type) {
@@ -480,7 +554,8 @@ int rs30x_get_status(rs30x_controller_t *con, uint8_t id) {
     if (rs30x_send(con, packet, sizeof(packet)) < 0) {
         return -1;
     }
-    return rs30x_begin_reply(con, id, packet, RS30X_STATUS_REPLY_SIZE,
+    return rs30x_begin_reply(con, id, packet, sizeof(packet),
+                             RS30X_STATUS_REPLY_SIZE,
                              RS30X_STATUS_DATA_SIZE, 2);
 }
 
@@ -503,7 +578,8 @@ int rs30x_get_position(rs30x_controller_t *con, uint8_t id) {
     if (rs30x_send(con, packet, sizeof(packet)) < 0) {
         return -1;
     }
-    if (rs30x_begin_reply(con, id, packet, RS30X_POSITION_REPLY_SIZE,
+    if (rs30x_begin_reply(con, id, packet, sizeof(packet),
+                          RS30X_POSITION_REPLY_SIZE,
                           RS30X_POSITION_DATA_SIZE, 1) < 0) {
         return -1;
     }
@@ -522,6 +598,42 @@ int rs30x_receive_position(rs30x_controller_t *con, int16_t *pos_current) {
         *pos_current = (int16_t)raw_position;
     }
     return result;
+}
+
+int rs30x_receive_move_reply(rs30x_controller_t *con, uint8_t *out_flags,
+                             uint8_t *out_data, size_t *inout_data_len) {
+    if (inout_data_len == NULL) {
+        errno = EINVAL;
+        return RS30X_RECEIVE_ERROR;
+    }
+
+    size_t capacity = *inout_data_len;
+    if (con->pending_reply_active &&
+        con->pending_reply_type == RS30X_MOVE_REPLY_TYPE) {
+        *inout_data_len = con->pending_reply_data_size;
+        if (capacity < con->pending_reply_data_size) {
+            errno = ENOSPC;
+            return RS30X_RECEIVE_ERROR;
+        }
+        if (con->pending_reply_data_size > 0 && out_data == NULL) {
+            errno = EINVAL;
+            return RS30X_RECEIVE_ERROR;
+        }
+    }
+
+    int result = rs30x_receive_pending(con, RS30X_MOVE_REPLY_TYPE);
+    if (result != RS30X_RECEIVE_COMPLETE) {
+        return result;
+    }
+
+    size_t data_size = con->pending_reply_data_size;
+    *inout_data_len = data_size;
+
+    if (out_flags != NULL) {
+        *out_flags = con->pending_reply[3];
+    }
+    memcpy(out_data, con->pending_reply + 7, data_size);
+    return RS30X_RECEIVE_COMPLETE;
 }
 
 int rs30x_receive_status(rs30x_controller_t *con) {

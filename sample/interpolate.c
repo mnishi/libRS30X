@@ -22,9 +22,7 @@
 #define RECEIVE_PENDING_FLAG 0x01u
 #define RECEIVE_ERROR_FLAG 0x02u
 #define MOVE_ERROR_FLAG 0x04u
-#define POSITION_REQUEST_ERROR_FLAG 0x08u
 #define INITIAL_MOVE_ERROR_FLAG 0x10u
-#define INITIAL_POSITION_REQUEST_ERROR_FLAG 0x20u
 #define OPERATION_NOT_ATTEMPTED (-2)
 
 typedef struct {
@@ -36,15 +34,12 @@ typedef struct {
     int status_ok;
     int receive_result;
     int receive_errno;
+    uint8_t reply_flags;
     int move_result;
     int move_errno;
-    int position_request_result;
-    int position_request_errno;
     uint32_t error_stage_flags;
     int initial_move_result;
     int initial_move_errno;
-    int initial_position_request_result;
-    int initial_position_request_errno;
 } log_entry_t;
 
 typedef struct {
@@ -60,8 +55,6 @@ typedef struct {
     size_t communication_error_count;
     int initial_move_result;
     int initial_move_errno;
-    int initial_position_request_result;
-    int initial_position_request_errno;
     uint32_t initial_error_stage_flags;
 } experiment_t;
 
@@ -81,9 +74,9 @@ static void append_log_entry(const experiment_t *experiment,
                              int16_t command_tenth_deg,
                              int16_t current_tenth_deg,
                              int status_ok, int receive_result,
-                             int receive_errno, int move_result,
-                             int move_errno, int position_request_result,
-                             int position_request_errno,
+                             int receive_errno, uint8_t reply_flags,
+                             int move_result,
+                             int move_errno,
                              uint32_t error_stage_flags) {
     if (log_count >= MAX_LOG_ENTRIES) return;
     log_entry_t *entry = &log_buffer[log_count++];
@@ -95,17 +88,12 @@ static void append_log_entry(const experiment_t *experiment,
     entry->status_ok = status_ok;
     entry->receive_result = receive_result;
     entry->receive_errno = receive_errno;
+    entry->reply_flags = reply_flags;
     entry->move_result = move_result;
     entry->move_errno = move_errno;
-    entry->position_request_result = position_request_result;
-    entry->position_request_errno = position_request_errno;
     entry->error_stage_flags = error_stage_flags;
     entry->initial_move_result = experiment->initial_move_result;
     entry->initial_move_errno = experiment->initial_move_errno;
-    entry->initial_position_request_result =
-        experiment->initial_position_request_result;
-    entry->initial_position_request_errno =
-        experiment->initial_position_request_errno;
 }
 
 static size_t required_periods(double src, double dest) {
@@ -140,9 +128,13 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
     }
 
     int16_t current_tenth_deg = 0;
-    int receive_result = rs30x_receive_position(controller, &current_tenth_deg);
+    uint8_t reply_flags = 0;
+    uint8_t reply_data[RS30X_REPLY_PACKET_CAPACITY];
+    size_t reply_data_len = sizeof(reply_data);
+    int receive_result = rs30x_receive_move_reply(
+        controller, &reply_flags, reply_data, &reply_data_len);
     int receive_errno = 0;
-    int status_ok = receive_result == RS30X_RECEIVE_COMPLETE;
+    int status_ok = 0;
     uint32_t error_stage_flags = experiment->initial_error_stage_flags;
     if (receive_result == RS30X_RECEIVE_PENDING) {
         error_stage_flags |= RECEIVE_PENDING_FLAG;
@@ -155,6 +147,15 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
         error_stage_flags |= RECEIVE_ERROR_FLAG;
         experiment->communication_error_count++;
     }
+    if (receive_result == RS30X_RECEIVE_ERROR && receive_errno == ENOSPC) {
+        experiment->step++;
+        append_log_entry(experiment, 0, current_tenth_deg, 0,
+                         receive_result, receive_errno, reply_flags,
+                         OPERATION_NOT_ATTEMPTED, 0,
+                         error_stage_flags);
+        set_error(experiment, ENOSPC);
+        return true;
+    }
 
     double destination_deg = targets_deg[experiment->segment];
     experiment->period++;
@@ -166,36 +167,37 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
     int16_t movement_time_ms = experiment->period < experiment->period_count
         ? 2 * CONTROL_PERIOD_MS : CONTROL_PERIOD_MS;
 
-    int move_result = rs30x_move_single(controller, experiment->servo_id,
-                                        command_tenth_deg, movement_time_ms);
+    int move_result = rs30x_move_single_with_reply(
+        controller, experiment->servo_id, command_tenth_deg, movement_time_ms,
+        RS30X_REPLY_MEM_42_59);
     int move_errno = 0;
     if (move_result < 0) {
         move_errno = errno != 0 ? errno : EIO;
         error_stage_flags |= MOVE_ERROR_FLAG;
         experiment->communication_error_count++;
     }
-    int position_request_result = rs30x_get_position(controller,
-                                                      experiment->servo_id);
-    int position_request_errno = 0;
-    if (position_request_result < 0) {
-        position_request_errno = errno != 0 ? errno : EIO;
-        error_stage_flags |= POSITION_REQUEST_ERROR_FLAG;
-        experiment->communication_error_count++;
+    if (receive_result == RS30X_RECEIVE_COMPLETE) {
+        if (reply_data_len >= 2) {
+            current_tenth_deg = (int16_t)((uint16_t)reply_data[0]
+                                  | ((uint16_t)reply_data[1] << 8));
+            status_ok = 1;
+        } else {
+            receive_result = RS30X_RECEIVE_ERROR;
+            receive_errno = EPROTO;
+            error_stage_flags |= RECEIVE_ERROR_FLAG;
+            experiment->communication_error_count++;
+        }
     }
-
     experiment->step++;
     append_log_entry(experiment, command_tenth_deg, current_tenth_deg,
-                     status_ok, receive_result, receive_errno, move_result,
-                     move_errno, position_request_result,
-                     position_request_errno, error_stage_flags);
+                     status_ok, receive_result, receive_errno, reply_flags,
+                     move_result,
+                     move_errno, error_stage_flags);
     experiment->initial_move_result = OPERATION_NOT_ATTEMPTED;
     experiment->initial_move_errno = 0;
-    experiment->initial_position_request_result = OPERATION_NOT_ATTEMPTED;
-    experiment->initial_position_request_errno = 0;
     experiment->initial_error_stage_flags = 0;
 
-    if ((move_result < 0 && move_errno == ENOSPC)
-            || (position_request_result < 0 && position_request_errno == ENOSPC)) {
+    if (move_result < 0 && move_errno == ENOSPC) {
         set_error(experiment, ENOSPC);
         return true;
     }
@@ -215,8 +217,8 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
 
 static void write_csv(uint8_t servo_id) {
     puts("step,servo_id,trajectory_period,trajectory_periods,command_tenth_deg,current_tenth_deg,status_ok,"
-         "receive_result,receive_errno,move_result,move_errno,position_request_result,position_request_errno,error_stage_flags,"
-         "initial_move_result,initial_move_errno,initial_position_request_result,initial_position_request_errno");
+         "receive_result,receive_errno,reply_flags,move_result,move_errno,error_stage_flags,"
+         "initial_move_result,initial_move_errno");
     for (size_t i = 0; i < log_count; i++) {
         const log_entry_t *entry = &log_buffer[i];
         printf("%" PRIu32 ",%u,%zu,%zu,%d,", entry->step,
@@ -227,14 +229,11 @@ static void write_csv(uint8_t servo_id) {
         } else {
             printf("nan,0");
         }
-        printf(",%d,%d,%d,%d,%d,%d,%" PRIu32 ",%d,%d,%d,%d\n",
+        printf(",%d,%d,%u,%d,%d,%" PRIu32 ",%d,%d\n",
                entry->receive_result, entry->receive_errno,
-               entry->move_result, entry->move_errno,
-               entry->position_request_result,
-               entry->position_request_errno, entry->error_stage_flags,
-               entry->initial_move_result, entry->initial_move_errno,
-               entry->initial_position_request_result,
-               entry->initial_position_request_errno);
+               entry->reply_flags, entry->move_result, entry->move_errno,
+               entry->error_stage_flags, entry->initial_move_result,
+               entry->initial_move_errno);
     }
 }
 
@@ -271,8 +270,6 @@ int main(int argc, char *argv[]) {
         .communication_error_count = 0,
         .initial_move_result = OPERATION_NOT_ATTEMPTED,
         .initial_move_errno = 0,
-        .initial_position_request_result = OPERATION_NOT_ATTEMPTED,
-        .initial_position_request_errno = 0,
         .initial_error_stage_flags = 0
     };
 
@@ -293,7 +290,8 @@ int main(int argc, char *argv[]) {
         experiment.error_code = errno;
         goto cleanup_controller;
     }
-    experiment.initial_move_result = rs30x_move_single(&controller, servo_id, 0, 0);
+    experiment.initial_move_result = rs30x_move_single_with_reply(
+        &controller, servo_id, 0, 0, RS30X_REPLY_MEM_42_59);
     if (experiment.initial_move_result < 0) {
         experiment.initial_move_errno = errno != 0 ? errno : EIO;
         experiment.initial_error_stage_flags |= INITIAL_MOVE_ERROR_FLAG;
@@ -329,16 +327,6 @@ int main(int argc, char *argv[]) {
                 RT_SCHED_PRIORITY, strerror(sched_result));
     }
 
-    experiment.initial_position_request_result =
-        rs30x_get_position(&controller, servo_id);
-    if (experiment.initial_position_request_result < 0) {
-        experiment.initial_position_request_errno = errno != 0 ? errno : EIO;
-        experiment.initial_error_stage_flags |= INITIAL_POSITION_REQUEST_ERROR_FLAG;
-        experiment.communication_error_count++;
-        if (experiment.initial_position_request_errno == ENOSPC) {
-            set_error(&experiment, ENOSPC);
-        }
-    }
     if (experiment.result == 0) {
         evdsptc_event_init(&event, run_interpolation_period,
                            (void *)&experiment, false, NULL);

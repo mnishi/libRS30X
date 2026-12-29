@@ -6,6 +6,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +70,7 @@ static pthread_t periodic_thread;
 static struct timespec interval = {0, CONTROL_PERIOD_NS};
 static log_entry_t log_buffer[MAX_LOG_ENTRIES];
 static size_t log_count;
+static bool debug_enabled;
 
 static void append_log_entry(const experiment_t *experiment,
                              int16_t command_tenth_deg,
@@ -117,6 +119,49 @@ static void set_error(experiment_t *experiment, int error_code) {
     }
 }
 
+static void dump_receive_diagnostics(const rs30x_controller_t *controller,
+                                    bool debug, const char *stage,
+                                    uint32_t step, int rc, int error_number,
+                                    uint8_t reply_flags) {
+    if (!debug && error_number == 0 && rc == RS30X_RECEIVE_COMPLETE) return;
+
+    size_t data_size = controller->last_transaction_rx_data_size;
+    if (data_size > sizeof(controller->last_transaction_rx_data)) {
+        data_size = sizeof(controller->last_transaction_rx_data);
+    }
+    size_t first_count = data_size;
+    if (first_count > 8) first_count = 8;
+    fprintf(stderr,
+            "interpolate: %s step=%" PRIu32 " rc=%d errno=%d (%s) "
+            "reply_flags=0x%02x rx_bytes=%zu rx_size=%zu truncated=%d "
+            "first_hex=",
+            stage, step, rc, error_number,
+            error_number != 0 ? strerror(error_number) : "none",
+            reply_flags, controller->last_transaction_bytes_received,
+            controller->last_transaction_rx_data_size,
+            controller->last_transaction_rx_data_truncated);
+    if (first_count == 0) {
+        fputs("(none)", stderr);
+    } else {
+        for (size_t i = 0; i < first_count; i++) {
+            fprintf(stderr, "%02x", controller->last_transaction_rx_data[i]);
+        }
+    }
+    fprintf(stderr, " echo_found=%d reply_bytes=%zu/%zu status_bytes=%zu",
+            controller->pending_echo_found, controller->pending_reply_bytes,
+            controller->pending_reply_size, controller->status_bytes_received);
+    if (debug) {
+        fputs(" rx_hex=", stderr);
+        for (size_t i = 0; i < data_size; i++) {
+            fprintf(stderr, "%02x", controller->last_transaction_rx_data[i]);
+        }
+        if (data_size == 0) {
+            fputs("(none)", stderr);
+        }
+    }
+    fputc('\n', stderr);
+}
+
 static bool run_interpolation_period(evdsptc_event_t *arg) {
     experiment_t *experiment = (experiment_t *)evdsptc_event_getparam(arg);
     rs30x_controller_t *controller = experiment->controller;
@@ -133,27 +178,34 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
     size_t reply_data_len = sizeof(reply_data);
     int receive_result = rs30x_receive_move_reply(
         controller, &reply_flags, reply_data, &reply_data_len);
-    int receive_errno = 0;
+    int receive_errno = receive_result == RS30X_RECEIVE_ERROR
+        ? (errno != 0 ? errno : EIO)
+        : (receive_result == RS30X_RECEIVE_PENDING ? EAGAIN
+           : (receive_result == RS30X_RECEIVE_COMPLETE ? 0 : EPROTO));
     int status_ok = 0;
     uint32_t error_stage_flags = experiment->initial_error_stage_flags;
+    if (debug_enabled || receive_result != RS30X_RECEIVE_COMPLETE) {
+        dump_receive_diagnostics(controller, debug_enabled, "receive",
+                                 experiment->step + 1, receive_result,
+                                 receive_errno, reply_flags);
+    }
     if (receive_result == RS30X_RECEIVE_PENDING) {
+        /* PENDING is incomplete data and is fatal in this fail-fast sample. */
         error_stage_flags |= RECEIVE_PENDING_FLAG;
     } else if (receive_result == RS30X_RECEIVE_ERROR) {
-        receive_errno = errno != 0 ? errno : EIO;
         error_stage_flags |= RECEIVE_ERROR_FLAG;
-        experiment->communication_error_count++;
     } else if (receive_result != RS30X_RECEIVE_COMPLETE) {
         receive_errno = EPROTO;
         error_stage_flags |= RECEIVE_ERROR_FLAG;
-        experiment->communication_error_count++;
     }
-    if (receive_result == RS30X_RECEIVE_ERROR && receive_errno == ENOSPC) {
+    if (receive_result != RS30X_RECEIVE_COMPLETE) {
+        experiment->communication_error_count++;
         experiment->step++;
         append_log_entry(experiment, 0, current_tenth_deg, 0,
                          receive_result, receive_errno, reply_flags,
                          OPERATION_NOT_ATTEMPTED, 0,
                          error_stage_flags);
-        set_error(experiment, ENOSPC);
+        set_error(experiment, receive_errno);
         return true;
     }
 
@@ -171,10 +223,14 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
         controller, experiment->servo_id, command_tenth_deg, movement_time_ms,
         RS30X_REPLY_MEM_42_59);
     int move_errno = 0;
+    int invalid_reply = 0;
     if (move_result < 0) {
         move_errno = errno != 0 ? errno : EIO;
         error_stage_flags |= MOVE_ERROR_FLAG;
         experiment->communication_error_count++;
+        dump_receive_diagnostics(controller, debug_enabled, "move_send",
+                                 experiment->step + 1, move_result,
+                                 move_errno, RS30X_REPLY_MEM_42_59);
     }
     if (receive_result == RS30X_RECEIVE_COMPLETE) {
         if (reply_data_len >= 2) {
@@ -186,6 +242,10 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
             receive_errno = EPROTO;
             error_stage_flags |= RECEIVE_ERROR_FLAG;
             experiment->communication_error_count++;
+            invalid_reply = 1;
+            dump_receive_diagnostics(controller, debug_enabled,
+                                     "receive_invalid_reply", experiment->step + 1,
+                                     receive_result, receive_errno, reply_flags);
         }
     }
     experiment->step++;
@@ -197,8 +257,12 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
     experiment->initial_move_errno = 0;
     experiment->initial_error_stage_flags = 0;
 
-    if (move_result < 0 && move_errno == ENOSPC) {
-        set_error(experiment, ENOSPC);
+    if (move_result < 0) {
+        set_error(experiment, move_errno);
+        return true;
+    }
+    if (invalid_reply) {
+        set_error(experiment, EPROTO);
         return true;
     }
 
@@ -239,18 +303,32 @@ static void write_csv(uint8_t servo_id) {
 
 int main(int argc, char *argv[]) {
     uint8_t servo_id = 1;
-    if (argc > 2) {
-        fprintf(stderr, "Usage: %s [servo_id]\n", argv[0]);
-        return 1;
-    }
-    if (argc == 2) {
+    int servo_id_seen = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--debug") == 0) {
+            if (debug_enabled) {
+                fprintf(stderr, "Usage: %s [servo_id] [--debug] "
+                                "(either order)\n", argv[0]);
+                return 1;
+            }
+            debug_enabled = true;
+            continue;
+        }
+        if (servo_id_seen) {
+            fprintf(stderr, "Usage: %s [servo_id] [--debug] "
+                            "(either order)\n", argv[0]);
+            return 1;
+        }
         char *end = NULL;
-        long value = strtol(argv[1], &end, 10);
-        if (end == argv[1] || *end != '\0' || value < 0 || value > 255) {
-            fprintf(stderr, "Invalid servo ID: %s\n", argv[1]);
+        long value = strtol(argv[i], &end, 10);
+        if (end == argv[i] || *end != '\0' || value < 0 || value > 255) {
+            fprintf(stderr, "Invalid argument: %s\n", argv[i]);
+            fprintf(stderr, "Usage: %s [servo_id] [--debug] "
+                            "(either order)\n", argv[0]);
             return 1;
         }
         servo_id = (uint8_t)value;
+        servo_id_seen = 1;
     }
 
     rs30x_controller_t controller;
@@ -276,18 +354,24 @@ int main(int argc, char *argv[]) {
     if (rs30x_set_compliance_slope(&controller, servo_id,
                                    COMPLIANCE_SLOPE_VALUE,
                                    COMPLIANCE_SLOPE_VALUE) < 0) {
-        experiment.result = -1;
-        experiment.error_code = errno;
+        int error_number = errno != 0 ? errno : EIO;
+        dump_receive_diagnostics(&controller, debug_enabled, "set_slope",
+                                 0, -1, error_number, 0);
+        set_error(&experiment, error_number);
         goto cleanup_controller;
     }
     if (rs30x_set_reply_delay(&controller, servo_id, REPLY_DELAY_VALUE) < 0) {
-        experiment.result = -1;
-        experiment.error_code = errno;
+        int error_number = errno != 0 ? errno : EIO;
+        dump_receive_diagnostics(&controller, debug_enabled, "set_reply_delay",
+                                 0, -1, error_number, 0);
+        set_error(&experiment, error_number);
         goto cleanup_controller;
     }
     if (rs30x_torque_on(&controller, servo_id) < 0) {
-        experiment.result = -1;
-        experiment.error_code = errno;
+        int error_number = errno != 0 ? errno : EIO;
+        dump_receive_diagnostics(&controller, debug_enabled, "torque_on",
+                                 0, -1, error_number, 0);
+        set_error(&experiment, error_number);
         goto cleanup_controller;
     }
     experiment.initial_move_result = rs30x_move_single_with_reply(
@@ -296,10 +380,19 @@ int main(int argc, char *argv[]) {
         experiment.initial_move_errno = errno != 0 ? errno : EIO;
         experiment.initial_error_stage_flags |= INITIAL_MOVE_ERROR_FLAG;
         experiment.communication_error_count++;
-        if (experiment.initial_move_errno == ENOSPC) {
-            set_error(&experiment, ENOSPC);
-            goto cleanup_controller;
-        }
+        dump_receive_diagnostics(&controller, debug_enabled, "initial_move_send",
+                                 0, experiment.initial_move_result,
+                                 experiment.initial_move_errno,
+                                 RS30X_REPLY_MEM_42_59);
+        experiment.step++;
+        append_log_entry(&experiment, 0, 0, 0, OPERATION_NOT_ATTEMPTED,
+                         experiment.initial_move_errno,
+                         RS30X_REPLY_MEM_42_59,
+                         experiment.initial_move_result,
+                         experiment.initial_move_errno,
+                         experiment.initial_error_stage_flags);
+        set_error(&experiment, experiment.initial_move_errno);
+        goto cleanup_controller;
     }
 
     struct timespec startup_wait = {3, 0};
@@ -336,18 +429,48 @@ int main(int argc, char *argv[]) {
     evdsptc_destroy(&ctx, true);
 
 cleanup_controller:
+    /* Give the final serial reply time to arrive before one nonblocking check. */
+    if (controller.pending_reply_active && controller.pending_address == 0x1E) {
+        struct timespec final_reply_wait = {0, 3000000L};
+        while (nanosleep(&final_reply_wait, &final_reply_wait) < 0 &&
+               errno == EINTR) {
+        }
+        uint8_t final_flags = 0;
+        uint8_t final_data[RS30X_REPLY_PACKET_CAPACITY];
+        size_t final_data_len = sizeof(final_data);
+        int final_rc = rs30x_receive_move_reply(
+            &controller, &final_flags, final_data, &final_data_len);
+        int final_errno = final_rc == RS30X_RECEIVE_ERROR
+            ? (errno != 0 ? errno : EIO)
+            : (final_rc == RS30X_RECEIVE_PENDING ? EAGAIN
+               : (final_rc == RS30X_RECEIVE_COMPLETE ? 0 : EPROTO));
+        dump_receive_diagnostics(&controller, debug_enabled,
+                                 "cleanup_final_receive", experiment.step,
+                                 final_rc, final_errno, final_flags);
+        if (final_rc != RS30X_RECEIVE_COMPLETE) {
+            if (experiment.result == 0) set_error(&experiment, final_errno);
+            experiment.communication_error_count++;
+        } else if (final_data_len < 2) {
+            if (experiment.result == 0) set_error(&experiment, EPROTO);
+            experiment.communication_error_count++;
+            dump_receive_diagnostics(&controller, debug_enabled,
+                                     "cleanup_invalid_reply", experiment.step,
+                                     RS30X_RECEIVE_ERROR, EPROTO, final_flags);
+        }
+    }
     if (rs30x_torque_off(&controller, servo_id) < 0) {
-        fprintf(stderr, "Failed to disable torque: %s\n", strerror(errno));
+        int error_number = errno != 0 ? errno : EIO;
+        dump_receive_diagnostics(&controller, debug_enabled, "torque_off",
+                                 experiment.step, -1, error_number, 0);
         if (experiment.result == 0) {
-            experiment.result = -1;
-            experiment.error_code = errno;
+            set_error(&experiment, error_number);
         }
     }
     rs30x_close(&controller);
     write_csv(servo_id);
     if (experiment.communication_error_count != 0) {
-        fprintf(stderr, "Warning: %zu communication operation(s) failed; "
-                        "the trajectory continued where possible.\n",
+        fprintf(stderr, "Communication failure: %zu operation(s) failed; "
+                        "interpolation stopped and cleanup completed.\n",
                 experiment.communication_error_count);
     }
     if (experiment.result != 0) {

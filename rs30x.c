@@ -471,25 +471,7 @@ static int rs30x_receive_pending(rs30x_controller_t *con, int expected_type) {
             }
 
             for (ssize_t i = 0; i < received; i++) {
-                if (!con->pending_echo_found) {
-                    if (con->pending_echo_window_size ==
-                        con->pending_request_size) {
-                        memmove(con->pending_echo_window,
-                                con->pending_echo_window + 1,
-                                con->pending_request_size - 1);
-                        con->pending_echo_window_size--;
-                    }
-                    con->pending_echo_window[con->pending_echo_window_size++] =
-                        incoming[i];
-                    if (con->pending_echo_window_size ==
-                            con->pending_request_size &&
-                        memcmp(con->pending_echo_window,
-                               con->pending_request,
-                               con->pending_request_size) == 0) {
-                        con->pending_echo_found = 1;
-                        con->pending_echo_window_size = 0;
-                    }
-                } else if (con->pending_reply_bytes == 0) {
+                if (con->pending_reply_bytes == 0) {
                     if (incoming[i] == 0xFD) {
                         con->pending_reply[0] = incoming[i];
                         con->pending_reply_bytes = 1;
@@ -512,15 +494,13 @@ static int rs30x_receive_pending(rs30x_controller_t *con, int expected_type) {
                 }
             }
 
-            if (con->pending_echo_found &&
-                con->pending_reply_bytes >= con->pending_reply_size) {
+            if (con->pending_reply_bytes >= con->pending_reply_size) {
                 break;
             }
         }
     }
 
-    if (con->pending_echo_found &&
-        con->pending_reply_bytes >= con->pending_reply_size) {
+    if (con->pending_reply_bytes >= con->pending_reply_size) {
         uint8_t *reply = con->pending_reply;
         if (reply[0] != 0xFD || reply[1] != 0xDF ||
             reply[2] != con->pending_id ||

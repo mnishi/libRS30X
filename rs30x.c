@@ -504,7 +504,7 @@ static int rs30x_receive_pending(rs30x_controller_t *con, int expected_type) {
         uint8_t *reply = con->pending_reply;
         if (reply[0] != 0xFD || reply[1] != 0xDF ||
             reply[2] != con->pending_id ||
-            reply[4] != con->pending_address ||
+            (expected_type != RS30X_MOVE_REPLY_TYPE && reply[4] != con->pending_address) ||
             reply[5] != con->pending_reply_data_size || reply[6] != 0x01 ||
             rs30x_calc_checksum(reply, con->pending_reply_size - 1) !=
                 reply[con->pending_reply_size - 1]) {

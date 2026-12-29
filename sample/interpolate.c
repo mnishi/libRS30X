@@ -71,6 +71,17 @@ static struct timespec interval = {0, CONTROL_PERIOD_NS};
 static log_entry_t log_buffer[MAX_LOG_ENTRIES];
 static size_t log_count;
 static bool debug_enabled;
+static struct timespec last_move_sent_ts;
+static bool has_last_move_sent_ts;
+static uint32_t last_move_sent_step;
+static struct timespec last_rx_start_ts;
+static bool has_last_rx_start_ts;
+
+static double elapsed_ms(const struct timespec *start,
+                                 const struct timespec *end) {
+        return (double)(end->tv_sec - start->tv_sec) * 1000.0 +
+                       (double)(end->tv_nsec - start->tv_nsec) / 1000000.0;
+}
 
 static void append_log_entry(const experiment_t *experiment,
                              int16_t command_tenth_deg,
@@ -176,8 +187,26 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
     uint8_t reply_flags = 0;
     uint8_t reply_data[RS30X_REPLY_PACKET_CAPACITY];
     size_t reply_data_len = sizeof(reply_data);
+    /* run_interpolation_period(): rs30x_receive_move_reply() の直前 */
+    struct timespec rx_start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &rx_start_ts);
+    if (debug_enabled && has_last_move_sent_ts) {
+        fprintf(stderr,
+                "interpolate: gap step=%" PRIu32 "<-%" PRIu32 " dt=%.3fms\n",
+                experiment->step + 1, last_move_sent_step,
+                elapsed_ms(&last_move_sent_ts, &rx_start_ts));
+    }
+    if (debug_enabled && has_last_rx_start_ts) {
+        fprintf(stderr,
+                "interpolate: period step=%" PRIu32 "<-%" PRIu32 " dt=%.3fms\n",
+                experiment->step + 1, experiment->step,
+                elapsed_ms(&last_rx_start_ts, &rx_start_ts));
+    }
+    last_rx_start_ts = rx_start_ts;
+    has_last_rx_start_ts = true;
+
     int receive_result = rs30x_receive_move_reply(
-        controller, &reply_flags, reply_data, &reply_data_len);
+            controller, &reply_flags, reply_data, &reply_data_len);
     int receive_errno = receive_result == RS30X_RECEIVE_ERROR
         ? (errno != 0 ? errno : EIO)
         : (receive_result == RS30X_RECEIVE_PENDING ? EAGAIN
@@ -222,6 +251,12 @@ static bool run_interpolation_period(evdsptc_event_t *arg) {
     int move_result = rs30x_move_single_with_reply(
         controller, experiment->servo_id, command_tenth_deg, movement_time_ms,
         RS30X_REPLY_MEM_42_59);
+    
+    if (move_result >= 0) {
+        clock_gettime(CLOCK_MONOTONIC, &last_move_sent_ts);
+        last_move_sent_step = experiment->step + 1;
+        has_last_move_sent_ts = true;
+    }
     int move_errno = 0;
     int invalid_reply = 0;
     if (move_result < 0) {
